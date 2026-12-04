@@ -50,6 +50,14 @@ from shigure_core.nodes.people_recognition.unknown_enrollment import (
     find_gallery_user_by_knn,
     select_dense_clusters,
 )
+from shigure_core.nodes.people_recognition.rank_order_merge import (
+    RANK_ORDER_DM_THRESHOLD,
+    RANK_ORDER_K,
+    GalleryRankOrderGraph,
+    build_gallery_rank_order_graph,
+    find_merge_plans_for_new_user,
+    merge_user_on_disk,
+)
 
 # COSINE_THRESHOLD = 0.363
 # AdaFace (L2 正規化 512次元) の初期しきい値。スコア分布が ArcFace と違うので
@@ -69,6 +77,9 @@ MAX_UNLABELED_POOL_SIZE = 500
 # 顔辞書(face_models)。登録先・追跡ノード・APIの参照先と共通化する。
 DIRECTORY = str(get_face_models_dir())
 REGISTRATION_MEMO_PATH = os.path.join(DIRECTORY, 'registration_memo.jsonl')
+RANK_ORDER_MERGE_MEMO_PATH = os.path.join(
+    DIRECTORY, 'rank_order_merge_memo.jsonl'
+)
 
 
 @dataclass
@@ -91,6 +102,9 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self.recognition_results = {}
         self.feature_num = 1
         self.last_renew_time = time.time()
+        self._stall_diag = os.environ.get('SHIGURE_STALL_DIAG', '').lower() in (
+            '1', 'true', 'yes',
+        )
 
         self.all_features = {}
         self.all_images = {}
@@ -157,6 +171,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
         # ディスク由来のユーザー集合。ディレクトリ削除時にメモリから落とす判定に使う。
         self._disk_backed_users = set()
         self._face_models_signature = None
+        self._rank_order_graph: Optional[GalleryRankOrderGraph] = None
         self._dict_lock = threading.Lock()
         self.reload_dictionary_from_disk(force=True)
 
@@ -218,11 +233,109 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 face_id=job.face_id,
             )
             if saved > 0:
-                self.rebuild_pca_model_on_disk()
+                merged = False
+                if self.save_registration and job.user_name.startswith('user_new'):
+                    self._rank_order_graph = None
+                    merged = self._try_rank_order_merge_after_new_user(
+                        job.user_name
+                    )
+                if not merged:
+                    self.rebuild_pca_model_on_disk()
         except Exception as exc:
             self.get_logger().error(
                 f'Background feature save failed for {job.user_name}: {exc}'
             )
+
+    def _get_rank_order_graph(self) -> GalleryRankOrderGraph:
+        """face_models 構成が変わるまで rank-order グラフを再利用する."""
+        signature = face_models_signature(DIRECTORY)
+        cached = self._rank_order_graph
+        if cached is not None and cached.signature == signature:
+            return cached
+        graph = build_gallery_rank_order_graph(Path(DIRECTORY))
+        self._rank_order_graph = graph
+        return graph
+
+    def _try_rank_order_merge_after_new_user(self, trigger_user: str) -> bool:
+        """user_new* 保存後に rank-order で既存ユーザーへ事後マージする."""
+        try:
+            graph = self._get_rank_order_graph()
+            plans = find_merge_plans_for_new_user(
+                Path(DIRECTORY),
+                trigger_user,
+                graph=graph,
+            )
+        except Exception as exc:
+            self.get_logger().error(
+                f'[rank_order] plan failed for {trigger_user}: {exc}'
+            )
+            return False
+        if not plans:
+            self.get_logger().info(
+                f'[rank_order] no merge for {trigger_user}'
+            )
+            return False
+
+        merged_any = False
+        executed_merges: list = []
+        for source_user, target_user in plans:
+            if source_user == target_user:
+                continue
+            try:
+                moved, discarded = merge_user_on_disk(
+                    Path(DIRECTORY),
+                    source_user,
+                    target_user,
+                    max_frontal=MAX_FEATURES_PER_USER,
+                )
+            except Exception as exc:
+                self.get_logger().error(
+                    f'[rank_order] merge {source_user} -> {target_user} '
+                    f'failed: {exc}'
+                )
+                continue
+            if moved > 0 or discarded > 0:
+                merged_any = True
+                executed_merges.append({
+                    'source_user': source_user,
+                    'target_user': target_user,
+                    'moved_frontal': moved,
+                    'discarded_frontal': discarded,
+                })
+                self.get_logger().info(
+                    f'[rank_order] merged {source_user} -> {target_user} '
+                    f'(moved={moved}, discarded={discarded})'
+                )
+            else:
+                self.get_logger().info(
+                    f'[rank_order] skip disk merge {source_user} -> '
+                    f'{target_user} (empty source)'
+                )
+
+        if not merged_any:
+            return False
+
+        self.append_rank_order_merge_memo(
+            trigger_user=trigger_user,
+            plans=plans,
+            executed_merges=executed_merges,
+        )
+
+        with self._dict_lock:
+            for source_user, _ in plans:
+                self.dictionary.pop(source_user, None)
+                self.profile_dictionary.pop(source_user, None)
+                self._disk_backed_users.discard(source_user)
+            self.reload_dictionary_from_disk(force=True)
+            self.rebuild_saved_hashes()
+            self._face_models_signature = face_models_signature(DIRECTORY)
+            self._rank_order_graph = None
+        self.rebuild_pca_model_on_disk()
+        self.get_logger().info(
+            f'[rank_order] dictionary reloaded after merge '
+            f'(trigger={trigger_user})'
+        )
+        return True
 
     def _background_worker_loop(self) -> None:
         while not self._background_stop.is_set():
@@ -245,6 +358,10 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 if self._background_stop.is_set() and history is None:
                     break
                 if history is not None:
+                    if self._stall_diag:
+                        self.get_logger().warn(
+                            f'[stall_diag] dictionary_renew_scheduled t_mono={time.monotonic():.3f}'
+                        )
                     self.dictionary_renew(history)
                 self.process_unlabeled_pool_dbscan()
                 handled = True
@@ -948,6 +1065,30 @@ class PeopleRecognitionNode(ImagePreviewNode):
         with open(REGISTRATION_MEMO_PATH, 'a', encoding='utf-8') as memo_file:
             memo_file.write(json.dumps(memo, ensure_ascii=False) + '\n')
 
+    def append_rank_order_merge_memo(
+        self,
+        *,
+        trigger_user: str,
+        plans: list,
+        executed_merges: list,
+    ) -> None:
+        """rank-order マージ履歴を jsonl へ追記する (定時 push でバックアップ)."""
+        memo = {
+            'timestamp': datetime.now().isoformat(timespec='seconds'),
+            'trigger_user': trigger_user,
+            'algorithm': 'rank_order_Dm',
+            'rank_order_k': RANK_ORDER_K,
+            'rank_order_dm_threshold': RANK_ORDER_DM_THRESHOLD,
+            'planned_merges': [
+                {'source_user': source, 'target_user': target}
+                for source, target in plans
+            ],
+            'executed_merges': executed_merges,
+        }
+        os.makedirs(os.path.dirname(RANK_ORDER_MERGE_MEMO_PATH), exist_ok=True)
+        with open(RANK_ORDER_MERGE_MEMO_PATH, 'a', encoding='utf-8') as memo_file:
+            memo_file.write(json.dumps(memo, ensure_ascii=False) + '\n')
+
     def save_features_for_user(
         self,
         user_name: str,
@@ -1122,6 +1263,11 @@ class PeopleRecognitionNode(ImagePreviewNode):
             保存件数（非同期保存のため常に 0。実保存はバックグラウンド）。
         """
         self.update_dictionary(people_id, user_name)
+        if self._stall_diag:
+            self.get_logger().warn(
+                f'[stall_diag] dictionary_update published people_id={people_id} '
+                f'name={user_name} t_mono={time.monotonic():.3f}'
+            )
         self._enqueue_save_features_job(
             _SaveFeaturesJob(
                 user_name=user_name,
@@ -1153,6 +1299,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
         """
         print("辞書の更新を開始します")
         recognition_history = msg
+        renew_t0 = time.perf_counter() if self._stall_diag else 0.0
 
         # 特徴数とスコアの計算（face_id バケット単位）
         for user in recognition_history.users:
@@ -1185,9 +1332,15 @@ class PeopleRecognitionNode(ImagePreviewNode):
                     continue
 
                 features = np.stack(features_list)
+                lp_t0 = time.perf_counter()
                 best_user = self.label_propagation(
                     features, people_id=people_id, face_id=face_id
                 )
+                if self._stall_diag:
+                    self.get_logger().warn(
+                        f'[stall_diag] LP ms={(time.perf_counter() - lp_t0) * 1000.0:.1f} '
+                        f'people_id={people_id} face_id={face_id}'
+                    )
                 if not best_user:
                     continue
 
@@ -1286,6 +1439,12 @@ class PeopleRecognitionNode(ImagePreviewNode):
                     face_id=face_id,
                 )
 
+        if self._stall_diag:
+            self.get_logger().warn(
+                f'[stall_diag] dictionary_renew_done ms='
+                f'{(time.perf_counter() - renew_t0) * 1000.0:.1f}'
+            )
+
     def label_propagation(
         self, unlabeled_features, people_id: str = '', face_id: str = ''
     ) -> str:
@@ -1335,7 +1494,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
         final_labels = label_prop.transduction_
         # label_distributions_ (各サンプルが各クラスに属する確率分布)
         label_probs = label_prop.label_distributions_
-                
+
         # ---------- 5) 「確信度が低い」サンプルを新規クラスに再割り当て ----------
         threshold = LP_CONFIDENCE_THRESHOLD
         existing_max_label = final_labels.max()  # 既存の最大ラベルID
@@ -1430,7 +1589,6 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 f'[LP] people_id={pid} face_id={fid} {low_confidence_count} sample(s) '
                 f'max_prob<{threshold:g} -> reassigned to new_label_id={new_label_id} (maps to unknown)'
             )
-    
 
     def update_dictionary(self, people_id: str, user_name: str):
         # user_name が文字列か確認
