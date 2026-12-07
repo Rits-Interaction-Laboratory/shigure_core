@@ -30,11 +30,20 @@ from shigure_core.nodes.face_analyzer import (
     FRONTAL_YAW_THRESHOLD,
 )
 from shigure_core.util.face_models_dir import (
+    auto_numbered_user_index,
+    canonical_user_id,
     face_models_signature,
     get_face_models_dir,
+    is_pending_new_user_id,
+    migrate_user_new_directories,
+    rename_user_id_on_disk,
     sync_all_user_file_prefixes,
 )
 from shigure_core.util.pca_model import build_pca_model
+from shigure_core.util.push_face_models import (
+    DEFAULT_REPO_DIR,
+    push_face_models,
+)
 
 from sklearn.semi_supervised import LabelPropagation
 from collections import Counter
@@ -137,10 +146,52 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self.min_det_score: float = \
             self.get_parameter('min_det_score').get_parameter_value().double_value
 
+        push_after_merge_desc = ParameterDescriptor(
+            type=ParameterType.PARAMETER_BOOL,
+            description=(
+                'true のとき rank-order マージ後に face_models を '
+                'バックアップ用 git リポジトリへ即時 push する。'
+            ),
+        )
+        self.declare_parameter(
+            'push_face_models_after_rank_order_merge',
+            True,
+            push_after_merge_desc,
+        )
+        self.push_face_models_after_rank_order_merge: bool = (
+            self.get_parameter('push_face_models_after_rank_order_merge')
+            .get_parameter_value()
+            .bool_value
+        )
+
+        backup_repo_desc = ParameterDescriptor(
+            type=ParameterType.PARAMETER_STRING,
+            description='face_models バックアップ用 git 作業コピーのパス。',
+        )
+        default_backup_repo = os.environ.get(
+            'SHIGURE_FACE_MODELS_BACKUP_REPO',
+            str(DEFAULT_REPO_DIR),
+        )
+        self.declare_parameter(
+            'face_models_backup_repo',
+            default_backup_repo,
+            backup_repo_desc,
+        )
+        self.face_models_backup_repo: str = (
+            self.get_parameter('face_models_backup_repo')
+            .get_parameter_value()
+            .string_value
+        )
+
         # 基底クラスの _on_set_parameters は上書きせず、専用コールバックを追加登録する。
         self.add_on_set_parameters_callback(self._on_set_parameters_people_recognition)
         self.get_logger().info('SaveRegistration : ' + str(self.save_registration))
         self.get_logger().info('MinDetScore : ' + str(self.min_det_score))
+        self.get_logger().info(
+            'PushFaceModelsAfterRankOrderMerge : '
+            f'{self.push_face_models_after_rank_order_merge} '
+            f'repo={self.face_models_backup_repo}'
+        )
 
         # QoS Settings
         shigure_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -234,12 +285,20 @@ class PeopleRecognitionNode(ImagePreviewNode):
             )
             if saved > 0:
                 merged = False
-                if self.save_registration and job.user_name.startswith('user_new'):
+                user_name = job.user_name
+                if self.save_registration and is_pending_new_user_id(user_name):
                     self._rank_order_graph = None
                     merged = self._try_rank_order_merge_after_new_user(
-                        job.user_name
+                        user_name
                     )
                 if not merged:
+                    if self.save_registration and is_pending_new_user_id(
+                        user_name
+                    ):
+                        user_name = self._canonicalize_pending_user_on_disk(
+                            user_name,
+                            job.people_id,
+                        )
                     self.rebuild_pca_model_on_disk()
         except Exception as exc:
             self.get_logger().error(
@@ -282,7 +341,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
             if source_user == target_user:
                 continue
             try:
-                moved, discarded = merge_user_on_disk(
+                moved, discarded, archive_dir = merge_user_on_disk(
                     Path(DIRECTORY),
                     source_user,
                     target_user,
@@ -301,10 +360,12 @@ class PeopleRecognitionNode(ImagePreviewNode):
                     'target_user': target_user,
                     'moved_frontal': moved,
                     'discarded_frontal': discarded,
+                    'discard_archive_dir': archive_dir,
                 })
                 self.get_logger().info(
                     f'[rank_order] merged {source_user} -> {target_user} '
-                    f'(moved={moved}, discarded={discarded})'
+                    f'(moved={moved}, discarded={discarded}, '
+                    f'archive={archive_dir})'
                 )
             else:
                 self.get_logger().info(
@@ -331,11 +392,31 @@ class PeopleRecognitionNode(ImagePreviewNode):
             self._face_models_signature = face_models_signature(DIRECTORY)
             self._rank_order_graph = None
         self.rebuild_pca_model_on_disk()
+        self._push_face_models_after_rank_order_merge(trigger_user)
         self.get_logger().info(
             f'[rank_order] dictionary reloaded after merge '
             f'(trigger={trigger_user})'
         )
         return True
+
+    def _push_face_models_after_rank_order_merge(self, trigger_user: str) -> None:
+        """マージ後の face_models（merge_discarded 含む）をバックアップ repo へ push."""
+        if not self.push_face_models_after_rank_order_merge:
+            return
+        if not self.save_registration:
+            return
+        try:
+            result = push_face_models(
+                Path(self.face_models_backup_repo).expanduser(),
+                commit_label=f'rank_order merge ({trigger_user})',
+            )
+            self.get_logger().info(
+                f'[face_models_push] after rank_order merge: {result}'
+            )
+        except Exception as exc:
+            self.get_logger().error(
+                f'[face_models_push] after rank_order merge failed: {exc}'
+            )
 
     def _background_worker_loop(self) -> None:
         while not self._background_stop.is_set():
@@ -406,6 +487,13 @@ class PeopleRecognitionNode(ImagePreviewNode):
         if not force and signature == self._face_models_signature:
             return False
 
+        migrated = migrate_user_new_directories(DIRECTORY)
+        if migrated:
+            pairs = ', '.join(f'{a}->{b}' for a, b in migrated)
+            self.get_logger().info(
+                f'[dict_sync] migrated pending user dirs: {pairs}'
+            )
+
         # user_new1 → user_aono のようにディレクトリだけ変えた場合、中の
         # user_new1_*.npy/.jpg もディレクトリ名に合わせてリネームする。
         renamed = sync_all_user_file_prefixes(DIRECTORY)
@@ -463,6 +551,17 @@ class PeopleRecognitionNode(ImagePreviewNode):
             elif param.name == 'min_det_score':
                 self.min_det_score = param.value
                 self.get_logger().info('MinDetScore : ' + str(self.min_det_score))
+            elif param.name == 'push_face_models_after_rank_order_merge':
+                self.push_face_models_after_rank_order_merge = bool(param.value)
+                self.get_logger().info(
+                    'PushFaceModelsAfterRankOrderMerge : '
+                    f'{self.push_face_models_after_rank_order_merge}'
+                )
+            elif param.name == 'face_models_backup_repo':
+                self.face_models_backup_repo = str(param.value)
+                self.get_logger().info(
+                    f'face_models_backup_repo={self.face_models_backup_repo}'
+                )
         return SetParametersResult(successful=True)
 
     def rebuild_pca_model_on_disk(self) -> None:
@@ -587,13 +686,54 @@ class PeopleRecognitionNode(ImagePreviewNode):
         """未使用の user_newN 名を返す（最大番号+1。欠番があっても衝突しない）."""
         max_idx = 0
         for key in dictionary.keys():
-            if not key.startswith('user_new'):
+            if is_pending_new_user_id(key):
+                suffix = key[len('user_new'):]
+                if suffix.isdigit():
+                    max_idx = max(max_idx, int(suffix))
                 continue
-            suffix = key[len('user_new'):]
-            if suffix.isdigit():
-                max_idx = max(max_idx, int(suffix))
+            numbered = auto_numbered_user_index(key)
+            if numbered is not None:
+                max_idx = max(max_idx, numbered)
         # 未ラベル池処理中に連続採番するため、メモリ上の最大+1を使う
         return f'user_new{max_idx + 1}'
+
+    def _rename_user_in_dictionary(self, old_id: str, new_id: str) -> None:
+        """メモリ辞書の user_id キーを差し替える."""
+        with self._dict_lock:
+            if old_id in self.dictionary:
+                self.dictionary[new_id] = self.dictionary.pop(old_id)
+            if old_id in self.profile_dictionary:
+                self.profile_dictionary[new_id] = self.profile_dictionary.pop(
+                    old_id
+                )
+            self._disk_backed_users.discard(old_id)
+            self._disk_backed_users.add(new_id)
+
+    def _canonicalize_pending_user_on_disk(
+        self,
+        user_name: str,
+        people_id: str,
+    ) -> str:
+        """user_newN ディレクトリを user_N へリネームし、辞書・確定通知を更新する."""
+        canonical = canonical_user_id(user_name)
+        if canonical == user_name:
+            return user_name
+        if not rename_user_id_on_disk(DIRECTORY, user_name, canonical):
+            self.get_logger().warn(
+                f'[dict_renew] skip canonicalize {user_name} -> {canonical} '
+                '(directory missing or target exists)'
+            )
+            return user_name
+
+        self.get_logger().info(
+            f'[dict_renew] canonicalized on disk: {user_name} -> {canonical}'
+        )
+        self._rename_user_in_dictionary(user_name, canonical)
+        self._face_models_signature = face_models_signature(DIRECTORY)
+        self._rank_order_graph = None
+        if people_id and ',' not in people_id:
+            self.update_dictionary(people_id, canonical)
+        return canonical
 
     def gallery_rescue_decide(
         self,

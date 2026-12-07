@@ -2,6 +2,7 @@ import glob
 import os
 import random
 import re
+from pathlib import Path
 from typing import List
 
 import cv2
@@ -22,6 +23,12 @@ from shigure_core.nodes.people_tracking.logic import PeopleTrackingLogic
 from shigure_core.nodes.people_tracking.tracking_info import TrackingInfo
 from shigure_core.util import compressed_depth_util, pose_key_points_util
 from shigure_core.util.face_models_dir import get_face_models_dir
+from shigure_core.util.user_display import debug_label_for_face_name
+from shigure_core.util.user_profiles import (
+    UserProfileStore,
+    default_user_profiles_path,
+    draw_caption_block_bgr,
+)
 
 # 横顔プロフィール特徴の保存間隔（フレーム）。過剰保存を防ぐ。
 PROFILE_SAVE_INTERVAL_FRAMES = 3
@@ -155,12 +162,42 @@ class PeopleTrackingNode(ImagePreviewNode):
                                ParameterDescriptor(type=ParameterType.PARAMETER_INTEGER,
                                                    description='人物を見失っても people_id を保持する最大フレーム数。'
                                                                '再出現時に同じIDへ復帰させIDの振り直し（顔名累積のリセット）を抑制する。0で従来動作。'))
+        self.declare_parameter(
+            'enable_user_profile_caption',
+            True,
+            ParameterDescriptor(
+                type=ParameterType.PARAMETER_BOOL,
+                description='true のとき、確定人物（青枠）の横に user_profiles.json の詳細を描画する。',
+            ),
+        )
+        self.declare_parameter(
+            'user_profiles_json',
+            '',
+            ParameterDescriptor(
+                type=ParameterType.PARAMETER_STRING,
+                description='プロフィール JSON パス。空なら face_models/user_profiles.json。',
+            ),
+        )
 
         self.threshold_distance: int = self.get_parameter('threshold_distance').get_parameter_value().integer_value
         self.threshold_person: float = self.get_parameter('threshold_person').get_parameter_value().double_value
         self.neck_index: int = self.get_parameter('neck_index').get_parameter_value().integer_value
         self.face_name_score_threshold: float = self.get_parameter('face_name_score_threshold').get_parameter_value().double_value
         self.tracking_max_age: int = self.get_parameter('tracking_max_age').get_parameter_value().integer_value
+        self.enable_user_profile_caption: bool = (
+            self.get_parameter('enable_user_profile_caption').get_parameter_value().bool_value
+        )
+        profiles_json_raw = (
+            self.get_parameter('user_profiles_json').get_parameter_value().string_value
+        )
+        profiles_path = (
+            default_user_profiles_path()
+            if not profiles_json_raw.strip()
+            else Path(profiles_json_raw.strip())
+        )
+        self._user_profiles = UserProfileStore(profiles_path)
+        if self.enable_user_profile_caption:
+            self.get_logger().info(f'User profile captions: {profiles_path}')
 
         self.add_on_set_parameters_callback(self._on_set_parameters_people_tracking)
 
@@ -198,6 +235,19 @@ class PeopleTrackingNode(ImagePreviewNode):
             elif param.name == 'enable_profile_insightface':
                 self.enable_profile_insightface = param.value
                 self.get_logger().info('EnableProfileInsightface : ' + str(self.enable_profile_insightface))
+            elif param.name == 'enable_user_profile_caption':
+                self.enable_user_profile_caption = param.value
+                self.get_logger().info(
+                    'EnableUserProfileCaption : ' + str(self.enable_user_profile_caption)
+                )
+            elif param.name == 'user_profiles_json':
+                path = (
+                    default_user_profiles_path()
+                    if not str(param.value).strip()
+                    else Path(str(param.value).strip())
+                )
+                self._user_profiles.set_path(path)
+                self.get_logger().info(f'UserProfilesJson : {path}')
             elif param.name == 'tracking_max_age':
                 self.tracking_max_age = param.value
                 self.tracking_info.set_max_age(param.value)
@@ -575,10 +625,10 @@ class PeopleTrackingNode(ImagePreviewNode):
                 label = f'ID : {people_id_num}'
             elif face_name.endswith('?'):
                 color = (0, 0, 255)      # 赤(BGR)：暫定
-                label = face_name
+                label = debug_label_for_face_name(face_name)
             else:
                 color = (255, 0, 0)      # 青(BGR)：確定
-                label = face_name
+                label = debug_label_for_face_name(face_name)
             cv2.circle(color_img, (x, y), 5, color, thickness=-1)
             cv2.rectangle(color_img, (left, top), (right, bottom), color, thickness=3)
             text_w, text_h = cv2.getTextSize(label,
@@ -586,6 +636,21 @@ class PeopleTrackingNode(ImagePreviewNode):
             cv2.rectangle(color_img, (left, top - text_h - 6), (left + text_w, top), color, -1)
             cv2.putText(color_img, label, (left, top - 4),
                         cv2.FONT_HERSHEY_PLAIN, 2.5, (255, 255, 255), thickness=3)
+            if (
+                self.enable_user_profile_caption
+                and face_name
+                and not face_name.endswith('?')
+                and self.confirmed_users.get(people_id) == face_name
+            ):
+                profile_lines = self._user_profiles.lines_for_user(face_name)
+                if profile_lines:
+                    draw_caption_block_bgr(
+                        color_img,
+                        right + 8,
+                        top,
+                        profile_lines,
+                        font_size=22,
+                    )
 
         # ① 認識中の顔box（people_recognition の検出結果）を描画する。
         self._draw_face_boxes(color_img)

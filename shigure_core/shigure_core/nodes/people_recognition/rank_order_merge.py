@@ -6,10 +6,12 @@ Otto らの近似 rank-order 距離 D_m と単連結クラスタで、
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -22,6 +24,8 @@ from shigure_core.util.face_models_dir import face_models_signature
 RANK_ORDER_K = 200
 # 近似 D_m のマージ閾値（同一人物フォルダ内の典型値より低めに設定）。
 RANK_ORDER_DM_THRESHOLD = 0.2
+# マージ時に溢れ・削除となる正面特徴・画像の退避先（face_models 直下）。
+MERGE_DISCARDED_SUBDIR = 'merge_discarded'
 
 _FRONTAL_IDX_RE = re.compile(r'_(\d+)$')
 
@@ -304,16 +308,90 @@ def _sorted_frontal_npys(user_dir: Path) -> List[Path]:
     return sorted(user_dir.glob('*.npy'), key=key)
 
 
-def _discard_remaining_frontal(source_dir: Path) -> int:
-    """Source 直下に残った正面特徴・jpg を削除し、削除した .npy 数を返す."""
+def _make_merge_discard_archive_dir(
+    face_models_dir: Path,
+    source_user: str,
+    target_user: str,
+) -> Path:
+    """1回のマージで破棄になるファイルを格納するディレクトリを作る."""
+    ts = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    folder = f'{ts}_{source_user}_to_{target_user}'
+    archive = face_models_dir / MERGE_DISCARDED_SUBDIR / folder
+    archive.mkdir(parents=True, exist_ok=True)
+    return archive
+
+
+def _archive_discarded_pair(
+    npy_path: Path,
+    archive_dir: Path,
+    *,
+    subdir: str,
+) -> None:
+    """.npy と対応 .jpg をアーカイブへ移動する（元ファイルは残さない）."""
+    dest_root = archive_dir / subdir
+    dest_root.mkdir(parents=True, exist_ok=True)
+    jpg_path = npy_path.with_suffix('.jpg')
+    os.replace(npy_path, dest_root / npy_path.name)
+    if jpg_path.is_file():
+        dest_jpg = dest_root / jpg_path.name
+        if dest_jpg.exists():
+            jpg_path.unlink()
+        else:
+            os.replace(jpg_path, dest_jpg)
+
+
+def _archive_jpg_only(
+    jpg_path: Path,
+    archive_dir: Path,
+    *,
+    subdir: str,
+) -> None:
+    """対になる .npy は既に移動済みで .jpg だけ余った場合のアーカイブ."""
+    if not jpg_path.is_file():
+        return
+    dest_root = archive_dir / subdir
+    dest_root.mkdir(parents=True, exist_ok=True)
+    dest_jpg = dest_root / jpg_path.name
+    if dest_jpg.exists():
+        jpg_path.unlink()
+    else:
+        os.replace(jpg_path, dest_jpg)
+
+
+def _discard_remaining_frontal(
+    source_dir: Path,
+    archive_dir: Path,
+) -> int:
+    """Source 直下に残った正面特徴・jpg をアーカイブし、退避した .npy 数を返す."""
     discarded = 0
     for src_npy in _sorted_frontal_npys(source_dir):
-        src_jpg = src_npy.with_suffix('.jpg')
-        src_npy.unlink()
-        if src_jpg.is_file():
-            src_jpg.unlink()
+        _archive_discarded_pair(src_npy, archive_dir, subdir='frontal')
         discarded += 1
     return discarded
+
+
+def _write_merge_discard_manifest(
+    archive_dir: Path,
+    *,
+    source_user: str,
+    target_user: str,
+    moved_frontal: int,
+    discarded_frontal: int,
+) -> None:
+    """退避内容のメタデータをアーカイブ直下に書く."""
+    manifest = {
+        'timestamp': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'source_user': source_user,
+        'target_user': target_user,
+        'moved_frontal': moved_frontal,
+        'discarded_frontal': discarded_frontal,
+        'reason': 'rank_order_merge',
+    }
+    path = archive_dir / 'manifest.json'
+    path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
+        encoding='utf-8',
+    )
 
 
 def _remove_source_user_tree(source_dir: Path) -> None:
@@ -328,17 +406,22 @@ def merge_user_on_disk(
     target_user: str,
     *,
     max_frontal: int = 100,
-) -> Tuple[int, int]:
-    """Source を target へマージし、溢れ分は破棄して source フォルダを削除する.
+) -> Tuple[int, int, str]:
+    """Source を target へマージし、溢れ分はアーカイブして source フォルダを削除する.
 
-    :return: (移動した正面枚数, 破棄した正面枚数)
+    溢れ・削除となる正面 .npy/.jpg は ``face_models/merge_discarded/`` 以下へ退避する。
+
+    :return: (移動した正面枚数, アーカイブした正面枚数, アーカイブディレクトリのパス)
     """
     base = Path(face_models_dir)
     source_dir = base / source_user
     target_dir = base / target_user
     if not source_dir.is_dir():
-        return 0, 0
+        return 0, 0, ''
     target_dir.mkdir(parents=True, exist_ok=True)
+    archive_dir = _make_merge_discard_archive_dir(
+        base, source_user, target_user
+    )
 
     current = len(list(target_dir.glob('*.npy')))
     remaining = max(0, max_frontal - current)
@@ -355,16 +438,27 @@ def merge_user_on_disk(
             os.replace(src_npy, dest_npy)
             if src_jpg.is_file():
                 if dest_jpg.exists():
-                    src_jpg.unlink()
+                    _archive_jpg_only(
+                        src_jpg, archive_dir, subdir='frontal_duplicate_jpg'
+                    )
                 else:
                     os.replace(src_jpg, dest_jpg)
             next_idx += 1
             moved += 1
 
-    _merge_profile_subdir(source_dir, target_dir, source_user, target_user)
-    discarded = _discard_remaining_frontal(source_dir)
+    _merge_profile_subdir(
+        source_dir, target_dir, source_user, target_user, archive_dir
+    )
+    discarded = _discard_remaining_frontal(source_dir, archive_dir)
+    _write_merge_discard_manifest(
+        archive_dir,
+        source_user=source_user,
+        target_user=target_user,
+        moved_frontal=moved,
+        discarded_frontal=discarded,
+    )
     _remove_source_user_tree(source_dir)
-    return moved, discarded
+    return moved, discarded, str(archive_dir)
 
 
 def _merge_profile_subdir(
@@ -372,6 +466,7 @@ def _merge_profile_subdir(
     target_dir: Path,
     source_user: str,
     target_user: str,
+    archive_dir: Optional[Path] = None,
 ) -> None:
     """横顔 profile/ を target 側へ移す（上限なし）."""
     src_profile = source_dir / 'profile'
@@ -397,7 +492,14 @@ def _merge_profile_subdir(
         os.replace(src_npy, dest_npy)
         if src_jpg.is_file():
             if dest_jpg.exists():
-                src_jpg.unlink()
+                if archive_dir is not None:
+                    _archive_jpg_only(
+                        src_jpg,
+                        archive_dir,
+                        subdir='profile_duplicate_jpg',
+                    )
+                else:
+                    src_jpg.unlink()
             else:
                 os.replace(src_jpg, dest_jpg)
         next_idx += 1

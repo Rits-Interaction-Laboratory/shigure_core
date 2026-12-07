@@ -17,6 +17,9 @@ from typing import List, Optional, Sequence
 from shigure_core.util.face_models_dir import get_face_models_dir
 
 DEFAULT_REPO_DIR = Path.home() / 'face_models_after_Adaface'
+DEFAULT_BACKUP_GIT_URL = (
+    'https://github.com/ryuhosoy/face_models_after_Adaface.git'
+)
 DEFAULT_REMOTE = 'origin'
 # 旧 OpenCV モデル等は顔辞書ではないので同期しない
 DEFAULT_EXCLUDES = (
@@ -84,6 +87,33 @@ def _path_matches_exclude(rel_path: Path, excludes: Sequence[str]) -> bool:
     return False
 
 
+def ensure_backup_repo(
+    repo_dir: Path | str,
+    *,
+    remote_url: Optional[str] = None,
+) -> Path:
+    """バックアップ用 git 作業コピーが無ければ clone する."""
+    dest = Path(repo_dir).expanduser().resolve()
+    if (dest / '.git').is_dir():
+        return dest
+    url = remote_url or os.environ.get(
+        'SHIGURE_FACE_MODELS_BACKUP_GIT_URL',
+        DEFAULT_BACKUP_GIT_URL,
+    )
+    if dest.exists() and any(dest.iterdir()):
+        raise FileNotFoundError(
+            f'git リポジトリではないが空でもない: {dest} '
+            f'(削除するか別パスを指定してください)'
+        )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    clone = _run(['git', 'clone', url, str(dest)], check=False)
+    if clone.returncode != 0:
+        raise RuntimeError(
+            f'git clone failed: {clone.stderr.strip() or clone.stdout.strip()}'
+        )
+    return dest
+
+
 def _sync_face_models(
     src: Path,
     repo_dir: Path,
@@ -141,6 +171,8 @@ def push_face_models(
     source_dir: Path | str | None = None,
     remote: str = DEFAULT_REMOTE,
     dry_run: bool = False,
+    commit_label: Optional[str] = None,
+    backup_git_url: Optional[str] = None,
 ) -> str:
     """変更があれば commit して push し、結果メッセージを返す.
 
@@ -148,6 +180,8 @@ def push_face_models(
     :param source_dir: face_models 実体（未指定なら get_face_models_dir）
     :param remote: push 先 remote 名
     :param dry_run: True なら rsync/commit/push せず差分有無だけ返す
+    :param commit_label: commit メッセージ先頭（未指定なら face_models snapshot）
+    :param backup_git_url: 作業コピー未作成時に clone する URL
     """
     src = Path(source_dir) if source_dir is not None else get_face_models_dir()
     dest = Path(repo_dir) if repo_dir is not None else Path(
@@ -160,14 +194,16 @@ def push_face_models(
 
     if not src.is_dir():
         raise FileNotFoundError(f'face_models が無い: {src}')
-    if not (dest / '.git').is_dir():
-        raise FileNotFoundError(
-            f'git リポジトリではない: {dest} '
-            f'(先に clone または git init してください)'
-        )
 
     if dry_run:
-        return f'dry-run ok src={src} repo={dest}'
+        if (dest / '.git').is_dir():
+            return f'dry-run ok src={src} repo={dest}'
+        return (
+            f'dry-run ok src={src} repo={dest} '
+            f'(would clone from {backup_git_url or DEFAULT_BACKUP_GIT_URL})'
+        )
+
+    ensure_backup_repo(dest, remote_url=backup_git_url)
 
     _ensure_local_git_identity(dest)
     _sync_face_models(src, dest)
@@ -188,8 +224,9 @@ def push_face_models(
         return 'no changes'
 
     stamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    label = commit_label or 'face_models snapshot'
     commit = _run(
-        ['git', 'commit', '-m', f'face_models snapshot {stamp}'],
+        ['git', 'commit', '-m', f'{label} {stamp}'],
         cwd=dest,
         check=False,
     )
