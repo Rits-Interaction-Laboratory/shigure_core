@@ -6,11 +6,47 @@ import os
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 # 正面: '{任意接頭辞}_{連番}' / 横顔: '{任意接頭辞}_profile_{連番}'
 _FRONTAL_STEM_RE = re.compile(r'^(?P<prefix>.+)_(?P<idx>\d+)$')
 _PROFILE_STEM_RE = re.compile(r'^(?P<prefix>.+)_profile_(?P<idx>\d+)$')
+_PENDING_NEW_USER_RE = re.compile(r'^user_new(\d+)$')
+_AUTO_NUMBERED_USER_RE = re.compile(r'^user_(\d+)$')
+
+
+def is_pending_new_user_id(user_id: str) -> bool:
+    """登録中の一時 ID（user_newN）かどうか."""
+    return bool(_PENDING_NEW_USER_RE.match(user_id))
+
+
+def canonical_user_id(user_id: str) -> str:
+    """user_newN を確定後の user_N に変換する。それ以外はそのまま."""
+    matched = _PENDING_NEW_USER_RE.match(user_id)
+    if matched:
+        return f'user_{matched.group(1)}'
+    return user_id
+
+
+def debug_label_for_face_name(face_name: str) -> str:
+    """デバッグ画像オーバーレイ用の face_name ラベルを返す.
+
+    ``user_new*`` / ``user_new*?`` は ``user_*`` / ``user_*?`` に揃える。
+    それ以外の user_id は ? の有無を保ったまま変更しない。
+    """
+    if not face_name:
+        return face_name
+    if face_name.endswith('?'):
+        return canonical_user_id(face_name[:-1]) + '?'
+    return canonical_user_id(face_name)
+
+
+def auto_numbered_user_index(user_id: str) -> Optional[int]:
+    """user_<数字> の連番を返す。該当しなければ None."""
+    matched = _AUTO_NUMBERED_USER_RE.match(user_id)
+    if matched is None:
+        return None
+    return int(matched.group(1))
 
 
 def get_face_models_dir() -> Path:
@@ -140,6 +176,53 @@ def sync_user_file_prefixes(user_dir: Path | str) -> int:
     return renamed
 
 
+def rename_user_id_on_disk(
+    face_models_dir: Path | str,
+    old_user_id: str,
+    new_user_id: str,
+) -> bool:
+    """ユーザーディレクトリ名を変更し、配下ファイルの接頭辞も揃える.
+
+    :return: リネームに成功したら True（変更なし・衝突時は False）
+    """
+    if old_user_id == new_user_id:
+        return False
+    base = Path(face_models_dir)
+    source = base / old_user_id
+    dest = base / new_user_id
+    if not source.is_dir():
+        return False
+    if dest.exists():
+        return False
+    source.rename(dest)
+    sync_user_file_prefixes(dest)
+    return True
+
+
+def migrate_user_new_directories(
+    face_models_dir: Path | str | None = None,
+) -> List[Tuple[str, str]]:
+    """face_models 配下の user_new* を user_* へ一括リネームする.
+
+    :return: 成功した (旧ID, 新ID) のリスト
+    """
+    base = Path(face_models_dir) if face_models_dir is not None else get_face_models_dir()
+    if not base.is_dir():
+        return []
+
+    migrations: List[Tuple[str, str]] = []
+    for user_dir in sorted(base.glob('user_new*')):
+        if not user_dir.is_dir():
+            continue
+        old_id = user_dir.name
+        new_id = canonical_user_id(old_id)
+        if new_id == old_id:
+            continue
+        if rename_user_id_on_disk(base, old_id, new_id):
+            migrations.append((old_id, new_id))
+    return migrations
+
+
 def sync_all_user_file_prefixes(face_models_dir: Path | str | None = None) -> int:
     """face_models 配下の全 user_* についてファイル接頭辞をディレクトリ名に揃える.
 
@@ -155,3 +238,33 @@ def sync_all_user_file_prefixes(face_models_dir: Path | str | None = None) -> in
         if user_dir.is_dir():
             total += sync_user_file_prefixes(user_dir)
     return total
+
+
+def main() -> None:
+    """CLI: face_models の user_new* を user_* へ移行しファイル接頭辞を揃える."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description='user_new* ディレクトリを user_* にリネームしファイル名を同期する',
+    )
+    parser.add_argument(
+        'face_models_dir',
+        nargs='?',
+        type=Path,
+        default=None,
+        help='face_models パス（未指定なら既定ディレクトリ）',
+    )
+    args = parser.parse_args()
+    base = args.face_models_dir if args.face_models_dir is not None else get_face_models_dir()
+    migrated = migrate_user_new_directories(base)
+    synced = sync_all_user_file_prefixes(base)
+    if migrated:
+        for old_id, new_id in migrated:
+            print(f'migrated: {old_id} -> {new_id}')
+    else:
+        print('no user_new* directories to migrate')
+    print(f'synced file prefixes: {synced} rename(s)')
+
+
+if __name__ == '__main__':
+    main()
