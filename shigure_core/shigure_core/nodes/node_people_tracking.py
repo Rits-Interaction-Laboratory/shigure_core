@@ -637,12 +637,14 @@ class PeopleTrackingNode(ImagePreviewNode):
             elif face_name.endswith('?'):
                 color = (0, 0, 255)      # 赤(BGR)：暫定
                 label = self._debug_user_label_state.label_for_face_name(
-                    face_name
+                    face_name,
+                    people_id,
                 )
             else:
                 color = (255, 0, 0)      # 青(BGR)：確定
                 label = self._debug_user_label_state.label_for_face_name(
-                    face_name
+                    face_name,
+                    people_id,
                 )
             cv2.circle(color_img, (x, y), 5, color, thickness=-1)
             cv2.rectangle(color_img, (left, top), (right, bottom), color, thickness=3)

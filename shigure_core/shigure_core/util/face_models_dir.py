@@ -68,7 +68,26 @@ class DebugNewUserLabelState:
         elif first_pid != people_id:
             self._show_canonical_slots.add(slot)
 
-    def label_for_face_name(self, face_name: str) -> str:
+    def _use_canonical_display(
+        self,
+        slot: int,
+        people_id: Optional[str],
+    ) -> bool:
+        """初回骨格以外（次回以降）なら確定前の暫定ラベルも user_N 表記にする."""
+        if slot in self._show_canonical_slots:
+            return True
+        if not people_id or ',' in people_id:
+            return False
+        first_pid = self._first_confirmed_people_by_slot.get(slot)
+        if first_pid is None:
+            return False
+        return first_pid != people_id
+
+    def label_for_face_name(
+        self,
+        face_name: str,
+        people_id: Optional[str] = None,
+    ) -> str:
         """face_name をデバッグ表示用文字列へ変換する."""
         if not face_name:
             return face_name
@@ -76,7 +95,7 @@ class DebugNewUserLabelState:
         base = face_name[:-1] if tentative else face_name
         slot = auto_numbered_slot_from_user_id(base)
         if slot is not None:
-            if slot in self._show_canonical_slots:
+            if self._use_canonical_display(slot, people_id):
                 base = f'user_{slot}'
             else:
                 base = f'user_new{slot}'
