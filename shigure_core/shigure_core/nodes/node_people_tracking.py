@@ -26,7 +26,6 @@ from shigure_core.util.face_models_dir import (
     DebugNewUserLabelState,
     get_face_models_dir,
     is_auto_numbered_user_id,
-    pending_user_id_from_face_name,
 )
 from shigure_core.util.user_profiles import (
     UserProfileStore,
@@ -438,6 +437,10 @@ class PeopleTrackingNode(ImagePreviewNode):
 
         if new_user_name != 'none':
             self.confirmed_users[update_people_id] = new_user_name
+            self._debug_user_label_state.register_confirmation(
+                update_people_id,
+                new_user_name,
+            )
             if (
                 is_auto_numbered_user_id(new_user_name)
                 or new_user_name.startswith('user_new')
@@ -582,18 +585,6 @@ class PeopleTrackingNode(ImagePreviewNode):
         if not publish_web and not self.is_debug_mode:
             return
 
-        pending_visible: set = set()
-        for people_id in self.tracking_info.get_alive_ids():
-            face_name = self.resolve_face_name(people_id)
-            pending_id = pending_user_id_from_face_name(face_name)
-            if pending_id is None:
-                confirmed = self.confirmed_users.get(people_id, '')
-                pending_id = pending_user_id_from_face_name(confirmed)
-            if pending_id is not None:
-                pending_visible.add(pending_id)
-        self._debug_user_label_state.update_visible_pending_users(
-            pending_visible
-        )
         self._draw_overlay(color_img, published_msg)
         self.print_fps(color_img)
 

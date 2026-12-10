@@ -30,21 +30,43 @@ def canonical_user_id(user_id: str) -> str:
     return user_id
 
 
-class DebugNewUserLabelState:
-    """デバッグ枠ラベル: user_new* は初回在室はそのまま、一度ロスト後は user_N 表記.
+def auto_numbered_slot_from_user_id(user_id: str) -> Optional[int]:
+    """user_newN / user_N の連番スロット N。名前付きユーザーは None."""
+    matched = _PENDING_NEW_USER_RE.match(user_id)
+    if matched:
+        return int(matched.group(1))
+    return auto_numbered_user_index(user_id)
 
-    ディスク上のフォルダ名（user_newN のまま）は変更しない。表示のみ切り替える。
+
+class DebugNewUserLabelState:
+    """デバッグ枠ラベル: 新規連番は初回骨格での確定までは user_newN、別骨格で再確定後は user_N.
+
+    辞書・ディスク上の ID（user_N 等）は変えず、追跡デバッグ画像の表示のみ切り替える。
+    人体が画面外に出ただけでは new は外さない。
     """
 
     def __init__(self) -> None:
-        self._visible_pending: Set[str] = set()
-        self._show_canonical: Set[str] = set()
+        self._first_confirmed_people_by_slot: Dict[int, str] = {}
+        self._show_canonical_slots: Set[int] = set()
 
     def update_visible_pending_users(self, pending_ids: Set[str]) -> None:
-        """フレームごとに画面上の user_newN 集合を渡す."""
-        lost = self._visible_pending - pending_ids
-        self._show_canonical |= lost
-        self._visible_pending = set(pending_ids)
+        """後方互換のため残す。表示切替には使わない."""
+        del pending_ids
+
+    def register_confirmation(self, people_id: str, user_id: str) -> None:
+        """/dictionary_update で確定した (people_id, user_id) を記録する."""
+        if not people_id or ',' in people_id:
+            return
+        if not user_id or user_id == 'none' or not user_id.startswith('user'):
+            return
+        slot = auto_numbered_slot_from_user_id(user_id)
+        if slot is None:
+            return
+        first_pid = self._first_confirmed_people_by_slot.get(slot)
+        if first_pid is None:
+            self._first_confirmed_people_by_slot[slot] = people_id
+        elif first_pid != people_id:
+            self._show_canonical_slots.add(slot)
 
     def label_for_face_name(self, face_name: str) -> str:
         """face_name をデバッグ表示用文字列へ変換する."""
@@ -52,8 +74,12 @@ class DebugNewUserLabelState:
             return face_name
         tentative = face_name.endswith('?')
         base = face_name[:-1] if tentative else face_name
-        if is_pending_new_user_id(base) and base in self._show_canonical:
-            base = canonical_user_id(base)
+        slot = auto_numbered_slot_from_user_id(base)
+        if slot is not None:
+            if slot in self._show_canonical_slots:
+                base = f'user_{slot}'
+            else:
+                base = f'user_new{slot}'
         return base + ('?' if tentative else '')
 
 
