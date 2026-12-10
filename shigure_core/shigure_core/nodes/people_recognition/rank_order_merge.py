@@ -123,11 +123,15 @@ def _compute_dm_fast(
     limit_ab = min(o_ab, k)
     limit_ba = min(o_ba, k)
 
+    # k-NN は自分自身を含めないため、相手 j が i のリストに現れたとき
+    # in_topk[j, j] は常に False になる。論文同様 j 自身は順位 0 扱いで一致とみなす。
     da = 0
     for t in range(limit_ab):
         x = int(neighbors[i, t])
         if x < 0:
             break
+        if x == j:
+            continue
         if not in_topk[j, x]:
             da += 1
     db = 0
@@ -135,6 +139,8 @@ def _compute_dm_fast(
         x = int(neighbors[j, t])
         if x < 0:
             break
+        if x == i:
+            continue
         if not in_topk[i, x]:
             db += 1
     denom = min(o_ab, o_ba)
