@@ -22,8 +22,10 @@ from shigure_core.nodes.node_image_preview import ImagePreviewNode
 from shigure_core.nodes.people_tracking.logic import PeopleTrackingLogic
 from shigure_core.nodes.people_tracking.tracking_info import TrackingInfo
 from shigure_core.util import compressed_depth_util, pose_key_points_util
-from shigure_core.util.face_models_dir import get_face_models_dir
-from shigure_core.util.user_display import debug_label_for_face_name
+from shigure_core.util.face_models_dir import (
+    debug_label_for_face_name,
+    get_face_models_dir,
+)
 from shigure_core.util.user_profiles import (
     UserProfileStore,
     default_user_profiles_path,
