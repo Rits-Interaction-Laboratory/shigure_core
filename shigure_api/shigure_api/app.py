@@ -271,12 +271,26 @@ class RankOrderMergeProposalHub:
             self._clients.discard(websocket)
 
     def pending_proposals(self) -> List[dict]:
-        return list(self._pending)
+        seen: set[str] = set()
+        out: List[dict] = []
+        for item in self._pending:
+            rid = str(item.get('request_id', ''))
+            if not rid or rid in seen:
+                continue
+            seen.add(rid)
+            out.append(item)
+        return out
 
     def remove_proposal(self, request_id: str) -> None:
         self._pending = [
             p for p in self._pending if p.get('request_id') != request_id
         ]
+
+    def clear_all_proposals(self) -> int:
+        """承認待ちスナップショットをすべて削除する."""
+        count = len(self._pending)
+        self._pending.clear()
+        return count
 
 
 hub = EventHub()
@@ -527,6 +541,36 @@ def create_app() -> FastAPI:
         """承認待ちの rank-order マージ提案一覧（再接続時のスナップショット用）。"""
         _verify_api_key(x_api_key)
         return {'proposals': rank_order_merge_hub.pending_proposals()}
+
+    @app.post('/api/rank_order_merge/clear')
+    def post_rank_order_merge_clear(
+        x_api_key: str | None = Header(default=None, alias='X-API-Key'),
+    ) -> dict:
+        """承認待ちマージ提案をすべて破棄する（ROS 側の待ちキューも拒否で解放）。"""
+        _verify_api_key(x_api_key)
+        from shigure_api.ros_bridge import request_rank_order_merge_decision
+
+        ids = {
+            str(p.get('request_id', '')).strip()
+            for p in rank_order_merge_hub.pending_proposals()
+        }
+        ids.discard('')
+        rejected: List[str] = []
+        for request_id in sorted(ids):
+            success, _message = request_rank_order_merge_decision(
+                request_id,
+                False,
+                timeout_sec=15.0,
+            )
+            if success:
+                rejected.append(request_id)
+        cleared = rank_order_merge_hub.clear_all_proposals()
+        return {
+            'ok': True,
+            'cleared_hub_entries': cleared,
+            'ros_rejected': rejected,
+            'ros_unknown_or_failed': sorted(ids - set(rejected)),
+        }
 
     @app.post('/api/rank_order_merge/decision')
     def post_rank_order_merge_decision(

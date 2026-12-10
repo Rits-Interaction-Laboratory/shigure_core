@@ -13,6 +13,8 @@ _FRONTAL_STEM_RE = re.compile(r'^(?P<prefix>.+)_(?P<idx>\d+)$')
 _PROFILE_STEM_RE = re.compile(r'^(?P<prefix>.+)_profile_(?P<idx>\d+)$')
 _PENDING_NEW_USER_RE = re.compile(r'^user_new(\d+)$')
 _AUTO_NUMBERED_USER_RE = re.compile(r'^user_(\d+)$')
+# rank-order マージで退避するアーカイブ（定時 push でも同期対象）
+MERGE_DISCARDED_SUBDIR = 'merge_discarded'
 
 
 def is_pending_new_user_id(user_id: str) -> bool:
@@ -56,10 +58,12 @@ class DebugNewUserLabelState:
 
 
 def pending_user_id_from_face_name(face_name: str) -> Optional[str]:
-    """face_name から user_newN を取り出す。該当しなければ None."""
+    """face_name から新規連番 user_N（またはレガシー user_newN）を取り出す."""
     if not face_name:
         return None
     base = face_name[:-1] if face_name.endswith('?') else face_name
+    if is_auto_numbered_user_id(base):
+        return base
     if is_pending_new_user_id(base):
         return base
     return None
@@ -81,6 +85,16 @@ def auto_numbered_user_index(user_id: str) -> Optional[int]:
     if matched is None:
         return None
     return int(matched.group(1))
+
+
+def is_auto_numbered_user_id(user_id: str) -> bool:
+    """自動採番スロット user_N か（user_newN や user_hosoya は含まない）."""
+    return auto_numbered_user_index(user_id) is not None
+
+
+def is_rank_order_merge_source_user(user_id: str) -> bool:
+    """rank-order で既存名へ統合しうるソース ID（新規採番の user_N のみ）."""
+    return is_auto_numbered_user_id(user_id)
 
 
 def get_face_models_dir() -> Path:

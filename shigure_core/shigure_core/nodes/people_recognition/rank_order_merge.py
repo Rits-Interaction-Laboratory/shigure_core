@@ -1,4 +1,4 @@
-"""登録後の user_new* を rank-order 距離で既存ユーザーへ統合する.
+"""登録後の user_N（連番スロット）を rank-order 距離で既存ユーザーへ統合する.
 
 Otto らの近似 rank-order 距離 D_m と単連結クラスタで、
 コサイン閾値では橋が切れた分裂 ID を事後マージする。
@@ -18,15 +18,16 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import faiss
 import numpy as np
 
-from shigure_core.util.face_models_dir import face_models_signature
+from shigure_core.util.face_models_dir import (
+    MERGE_DISCARDED_SUBDIR,
+    face_models_signature,
+    is_rank_order_merge_source_user,
+)
 
 # 各特徴の上位 k 近傍（Otto 論文は k=200 規模）。
 RANK_ORDER_K = 200
 # 近似 D_m のマージ閾値（同一人物フォルダ内の典型値より低めに設定）。
 RANK_ORDER_DM_THRESHOLD = 0.2
-# マージ時に溢れ・削除となる正面特徴・画像の退避先（face_models 直下）。
-MERGE_DISCARDED_SUBDIR = 'merge_discarded'
-
 _FRONTAL_IDX_RE = re.compile(r'_(\d+)$')
 
 
@@ -232,8 +233,9 @@ def _component_from_seeds(
     return sorted(visited)
 
 
-def _is_new_user(user_id: str) -> bool:
-    return user_id.startswith('user_new')
+def _is_merge_source_user(user_id: str) -> bool:
+    """マージのソース側（新規採番 user_N）."""
+    return is_rank_order_merge_source_user(user_id)
 
 
 def merge_plans_from_component(
@@ -241,18 +243,18 @@ def merge_plans_from_component(
 ) -> List[Tuple[str, str]]:
     """1成分内の user_id 集合から (source, target) のマージ計画を作る.
 
-    - user_new* → 既存1名: 全 user_new* をその既存へ
-    - 既存が2名以上: 自動マージしない
-    - user_new* のみ: 自動マージしない
+    - ソース: user_<数字>（連番スロット）のみ
+    - ターゲット: 上記以外（user_hosoya 等）が成分内でちょうど1名
+    - ターゲットが2名以上、またはソースのみ: 自動マージしない
     """
-    news = sorted(u for u in user_ids if _is_new_user(u))
-    existing = sorted(u for u in user_ids if not _is_new_user(u))
-    if not news:
+    sources = sorted(u for u in user_ids if _is_merge_source_user(u))
+    targets = sorted(u for u in user_ids if not _is_merge_source_user(u))
+    if not sources:
         return []
-    if len(existing) != 1:
+    if len(targets) != 1:
         return []
-    target = existing[0]
-    return [(src, target) for src in news]
+    target = targets[0]
+    return [(src, target) for src in sources]
 
 
 def find_merge_plans_for_new_user(
@@ -264,7 +266,7 @@ def find_merge_plans_for_new_user(
     graph: Optional[GalleryRankOrderGraph] = None,
 ) -> List[Tuple[str, str]]:
     """trigger_user を含む成分だけを見て、登録後マージ計画を返す."""
-    if not _is_new_user(trigger_user):
+    if not _is_merge_source_user(trigger_user):
         return []
 
     if graph is None:

@@ -46,15 +46,12 @@ from shigure_core.util.face_models_dir import (
     face_models_signature,
     get_face_models_dir,
     is_pending_new_user_id,
+    is_rank_order_merge_source_user,
     migrate_user_new_directories,
     rename_user_id_on_disk,
     sync_all_user_file_prefixes,
 )
 from shigure_core.util.pca_model import build_pca_model
-from shigure_core.util.push_face_models import (
-    DEFAULT_REPO_DIR,
-    push_face_models,
-)
 
 from sklearn.semi_supervised import LabelPropagation
 from collections import Counter
@@ -127,6 +124,19 @@ class _PendingRankOrderMerge:
     people_id: str
 
 
+@dataclass
+class _RankOrderMergeFinalizeJob:
+    """マージ承認後の辞書再読込・PCA・push（サービス応答後にバックグラウンド実行）."""
+
+    trigger_user: str
+    plans: List[Tuple[str, str]]
+    executed_merges: list
+    decision: str
+    request_id: Optional[str] = None
+    proposals: Optional[list] = None
+    rebuild_pca_only: bool = False
+
+
 class PeopleRecognitionNode(ImagePreviewNode):
 
     def __init__(self):
@@ -170,43 +180,6 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self.min_det_score: float = \
             self.get_parameter('min_det_score').get_parameter_value().double_value
 
-        push_after_merge_desc = ParameterDescriptor(
-            type=ParameterType.PARAMETER_BOOL,
-            description=(
-                'true のとき rank-order マージ後に face_models を '
-                'バックアップ用 git リポジトリへ即時 push する。'
-            ),
-        )
-        self.declare_parameter(
-            'push_face_models_after_rank_order_merge',
-            True,
-            push_after_merge_desc,
-        )
-        self.push_face_models_after_rank_order_merge: bool = (
-            self.get_parameter('push_face_models_after_rank_order_merge')
-            .get_parameter_value()
-            .bool_value
-        )
-
-        backup_repo_desc = ParameterDescriptor(
-            type=ParameterType.PARAMETER_STRING,
-            description='face_models バックアップ用 git 作業コピーのパス。',
-        )
-        default_backup_repo = os.environ.get(
-            'SHIGURE_FACE_MODELS_BACKUP_REPO',
-            str(DEFAULT_REPO_DIR),
-        )
-        self.declare_parameter(
-            'face_models_backup_repo',
-            default_backup_repo,
-            backup_repo_desc,
-        )
-        self.face_models_backup_repo: str = (
-            self.get_parameter('face_models_backup_repo')
-            .get_parameter_value()
-            .string_value
-        )
-
         merge_approval_desc = ParameterDescriptor(
             type=ParameterType.PARAMETER_BOOL,
             description=(
@@ -229,11 +202,6 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self.add_on_set_parameters_callback(self._on_set_parameters_people_recognition)
         self.get_logger().info('SaveRegistration : ' + str(self.save_registration))
         self.get_logger().info('MinDetScore : ' + str(self.min_det_score))
-        self.get_logger().info(
-            'PushFaceModelsAfterRankOrderMerge : '
-            f'{self.push_face_models_after_rank_order_merge} '
-            f'repo={self.face_models_backup_repo}'
-        )
         self.get_logger().info(
             f'RankOrderMergeRequireApproval : '
             f'{self.rank_order_merge_require_approval}'
@@ -259,6 +227,12 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self._rank_order_merge_proposal_pub = self.create_publisher(
             RankOrderMergeProposal,
             RANK_ORDER_MERGE_PROPOSAL_TOPIC,
+            10,
+        )
+        self.create_subscription(
+            RankOrderMergeProposal,
+            RANK_ORDER_MERGE_PROPOSAL_TOPIC,
+            self._on_rank_order_merge_proposal_msg,
             10,
         )
         self.create_service(
@@ -289,6 +263,9 @@ class PeopleRecognitionNode(ImagePreviewNode):
         # 辞書更新・特徴保存はカメラコールバックと分離（確定通知は先、保存は遅延可）。
         self._renew_queue: queue.Queue[Optional[RecognitionHistory]] = queue.Queue(maxsize=1)
         self._save_queue: queue.Queue[Optional[_SaveFeaturesJob]] = queue.Queue()
+        self._merge_finalize_queue: queue.Queue[
+            Optional[_RankOrderMergeFinalizeJob]
+        ] = queue.Queue()
         self._background_stop = threading.Event()
         self._background_thread = threading.Thread(
             target=self._background_worker_loop,
@@ -306,6 +283,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
             return
         self._background_stop.set()
         self._save_queue.put(None)
+        self._merge_finalize_queue.put(None)
         try:
             self._renew_queue.put_nowait(None)
         except queue.Full:
@@ -330,6 +308,42 @@ class PeopleRecognitionNode(ImagePreviewNode):
     def _enqueue_save_features_job(self, job: _SaveFeaturesJob) -> None:
         self._save_queue.put(job)
 
+    def _enqueue_rank_order_merge_finalize(
+        self,
+        job: _RankOrderMergeFinalizeJob,
+    ) -> None:
+        self._merge_finalize_queue.put(job)
+
+    def _run_rank_order_merge_finalize_job(
+        self,
+        job: _RankOrderMergeFinalizeJob,
+    ) -> None:
+        try:
+            if job.executed_merges:
+                self._finalize_rank_order_merge(
+                    job.trigger_user,
+                    job.plans,
+                    job.executed_merges,
+                    decision=job.decision,
+                    request_id=job.request_id,
+                    proposals=job.proposals,
+                )
+            else:
+                if job.rebuild_pca_only:
+                    self.rebuild_pca_model_on_disk()
+                self.append_rank_order_merge_memo(
+                    trigger_user=job.trigger_user,
+                    plans=job.plans,
+                    executed_merges=job.executed_merges,
+                    decision=job.decision,
+                    request_id=job.request_id,
+                    proposals=job.proposals,
+                )
+        except Exception as exc:
+            self.get_logger().error(
+                f'[rank_order] background finalize failed: {exc}'
+            )
+
     def _run_save_features_job(self, job: _SaveFeaturesJob) -> None:
         try:
             saved = self.save_features_for_user(
@@ -343,7 +357,9 @@ class PeopleRecognitionNode(ImagePreviewNode):
             if saved > 0:
                 merged = False
                 user_name = job.user_name
-                if self.save_registration and is_pending_new_user_id(user_name):
+                if self.save_registration and is_rank_order_merge_source_user(
+                    user_name
+                ):
                     self._rank_order_graph = None
                     plans = self._plan_rank_order_merge(user_name)
                     if plans and self.rank_order_merge_require_approval:
@@ -386,7 +402,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self,
         trigger_user: str,
     ) -> List[Tuple[str, str]]:
-        """user_new* 保存後の rank-order マージ計画を返す."""
+        """user_N 保存後の rank-order マージ計画を返す."""
         try:
             graph = self._get_rank_order_graph()
             plans = find_merge_plans_for_new_user(
@@ -411,6 +427,41 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 p.source_user == source_user
                 for p in self._pending_rank_order_merges.values()
             )
+
+    def _remember_rank_order_merge_proposal(
+        self,
+        msg: RankOrderMergeProposal,
+    ) -> bool:
+        """提案を承認待ちキューへ載せる（未登録の request_id のみ）."""
+        request_id = (msg.request_id or '').strip()
+        if not request_id:
+            return False
+        source_user = (msg.source_user or '').strip()
+        target_user = (msg.target_user or '').strip()
+        if not source_user or not target_user or source_user == target_user:
+            return False
+        with self._dict_lock:
+            if request_id in self._pending_rank_order_merges:
+                return False
+            self._pending_rank_order_merges[request_id] = _PendingRankOrderMerge(
+                request_id=request_id,
+                trigger_user=(msg.trigger_user or '').strip() or source_user,
+                source_user=source_user,
+                target_user=target_user,
+                people_id='',
+            )
+        self.get_logger().info(
+            f'[rank_order] merge proposal queued {source_user} -> '
+            f'{target_user} request_id={request_id}'
+        )
+        return True
+
+    def _on_rank_order_merge_proposal_msg(
+        self,
+        msg: RankOrderMergeProposal,
+    ) -> None:
+        """外部または自ノード発行の提案を承認待ちへ登録する（API/手動テスト用も含む）."""
+        self._remember_rank_order_merge_proposal(msg)
 
     def _offer_rank_order_merge_approval(
         self,
@@ -509,7 +560,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
         request_id: Optional[str] = None,
         proposals: Optional[list] = None,
     ) -> None:
-        """マージ後の辞書再読込・メモ・必要なら push."""
+        """マージ後の辞書再読込・メモ."""
         if executed_merges:
             with self._dict_lock:
                 for source_user, _ in plans:
@@ -521,7 +572,6 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 self._face_models_signature = face_models_signature(DIRECTORY)
                 self._rank_order_graph = None
             self.rebuild_pca_model_on_disk()
-            self._push_face_models_after_rank_order_merge(trigger_user)
             self.get_logger().info(
                 f'[rank_order] dictionary reloaded after merge '
                 f'(trigger={trigger_user})'
@@ -587,14 +637,25 @@ class PeopleRecognitionNode(ImagePreviewNode):
                     pending.source_user,
                     pending.people_id,
                 )
-                self.rebuild_pca_model_on_disk()
+                self._enqueue_rank_order_merge_finalize(
+                    _RankOrderMergeFinalizeJob(
+                        trigger_user=pending.trigger_user,
+                        plans=plans,
+                        executed_merges=[],
+                        decision='approved_no_changes',
+                        request_id=request_id,
+                        rebuild_pca_only=True,
+                    ),
+                )
                 return response
-            self._finalize_rank_order_merge(
-                pending.trigger_user,
-                plans,
-                [row],
-                decision='executed_approved',
-                request_id=request_id,
+            self._enqueue_rank_order_merge_finalize(
+                _RankOrderMergeFinalizeJob(
+                    trigger_user=pending.trigger_user,
+                    plans=plans,
+                    executed_merges=[row],
+                    decision='executed_approved',
+                    request_id=request_id,
+                ),
             )
             response.success = True
             response.message = 'merged'
@@ -604,13 +665,15 @@ class PeopleRecognitionNode(ImagePreviewNode):
             pending.source_user,
             pending.people_id,
         )
-        self.rebuild_pca_model_on_disk()
-        self.append_rank_order_merge_memo(
-            trigger_user=pending.trigger_user,
-            plans=plans,
-            executed_merges=[],
-            decision='rejected',
-            request_id=request_id,
+        self._enqueue_rank_order_merge_finalize(
+            _RankOrderMergeFinalizeJob(
+                trigger_user=pending.trigger_user,
+                plans=plans,
+                executed_merges=[],
+                decision='rejected',
+                request_id=request_id,
+                rebuild_pca_only=True,
+            ),
         )
         self.get_logger().info(
             f'[rank_order] merge rejected {pending.source_user} -> '
@@ -619,25 +682,6 @@ class PeopleRecognitionNode(ImagePreviewNode):
         response.success = True
         response.message = 'rejected'
         return response
-
-    def _push_face_models_after_rank_order_merge(self, trigger_user: str) -> None:
-        """マージ後の face_models（merge_discarded 含む）をバックアップ repo へ push."""
-        if not self.push_face_models_after_rank_order_merge:
-            return
-        if not self.save_registration:
-            return
-        try:
-            result = push_face_models(
-                Path(self.face_models_backup_repo).expanduser(),
-                commit_label=f'rank_order merge ({trigger_user})',
-            )
-            self.get_logger().info(
-                f'[face_models_push] after rank_order merge: {result}'
-            )
-        except Exception as exc:
-            self.get_logger().error(
-                f'[face_models_push] after rank_order merge failed: {exc}'
-            )
 
     def _background_worker_loop(self) -> None:
         while not self._background_stop.is_set():
@@ -650,6 +694,16 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 if save_job is None:
                     break
                 self._run_save_features_job(save_job)
+                handled = True
+
+            try:
+                finalize_job = self._merge_finalize_queue.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                if finalize_job is None:
+                    break
+                self._run_rank_order_merge_finalize_job(finalize_job)
                 handled = True
 
             try:
@@ -772,17 +826,6 @@ class PeopleRecognitionNode(ImagePreviewNode):
             elif param.name == 'min_det_score':
                 self.min_det_score = param.value
                 self.get_logger().info('MinDetScore : ' + str(self.min_det_score))
-            elif param.name == 'push_face_models_after_rank_order_merge':
-                self.push_face_models_after_rank_order_merge = bool(param.value)
-                self.get_logger().info(
-                    'PushFaceModelsAfterRankOrderMerge : '
-                    f'{self.push_face_models_after_rank_order_merge}'
-                )
-            elif param.name == 'face_models_backup_repo':
-                self.face_models_backup_repo = str(param.value)
-                self.get_logger().info(
-                    f'face_models_backup_repo={self.face_models_backup_repo}'
-                )
             elif param.name == 'rank_order_merge_require_approval':
                 self.rank_order_merge_require_approval = bool(param.value)
                 self.get_logger().info(
@@ -910,7 +953,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
             return "unknown", 0.0
 
     def generate_new_user_name(self, dictionary):
-        """未使用の user_newN 名を返す（最大番号+1。欠番があっても衝突しない）."""
+        """未使用の user_N 名を返す（最大番号+1。欠番があっても衝突しない）."""
         max_idx = 0
         for key in dictionary.keys():
             if is_pending_new_user_id(key):
@@ -921,8 +964,15 @@ class PeopleRecognitionNode(ImagePreviewNode):
             numbered = auto_numbered_user_index(key)
             if numbered is not None:
                 max_idx = max(max_idx, numbered)
-        # 未ラベル池処理中に連続採番するため、メモリ上の最大+1を使う
-        return f'user_new{max_idx + 1}'
+        base = Path(DIRECTORY)
+        if base.is_dir():
+            for user_dir in base.glob('user_*'):
+                if not user_dir.is_dir():
+                    continue
+                numbered = auto_numbered_user_index(user_dir.name)
+                if numbered is not None:
+                    max_idx = max(max_idx, numbered)
+        return f'user_{max_idx + 1}'
 
     def _rename_user_in_dictionary(self, old_id: str, new_id: str) -> None:
         """メモリ辞書の user_id キーを差し替える."""

@@ -7,6 +7,11 @@ from typing import Any, Dict, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from shigure_core.util.face_models_dir import (
+    is_auto_numbered_user_id,
+    is_pending_new_user_id,
+)
+
 # 入室時刻は日本時間（秒精度、+09:00）で返す。
 JST = timezone(timedelta(hours=9))
 
@@ -159,7 +164,7 @@ def event_from_dictionary_update(people_id: str, name: str) -> Optional[UserEven
             people_id=people_id,
             message=f'ユーザー登録に失敗しました（people_id={people_id}）',
         )
-    if name.startswith('user_new'):
+    if is_pending_new_user_id(name) or is_auto_numbered_user_id(name):
         return UserEvent(
             type='user_registered',
             user_id=name,

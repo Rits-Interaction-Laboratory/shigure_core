@@ -2,6 +2,8 @@
 
 コード用 shigure_core には載せない。個人データ（顔画像・埋め込み）専用の
 非公開リポジトリへ、rsync 後に commit/push する。
+
+``face_models/merge_discarded/``（マージ退避）も定時 push の同期対象に含める。
 """
 
 from __future__ import annotations
@@ -117,6 +119,37 @@ def ensure_backup_repo(
 def _sync_face_models(
     src: Path,
     repo_dir: Path,
+def _sync_directory_mirror(src_dir: Path, dest_dir: Path) -> None:
+    """単一ディレクトリを宛先へミラー同期する（存在しないソースは何もしない）."""
+    if not src_dir.is_dir():
+        return
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if shutil.which('rsync') is not None:
+        result = _run(
+            ['rsync', '-a', '--delete', f'{src_dir}/', f'{dest_dir}/'],
+            check=False,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f'rsync failed ({src_dir}): '
+                f'{result.stderr.strip() or result.stdout.strip()}'
+            )
+        return
+    for child in list(dest_dir.iterdir()):
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
+    for path in src_dir.rglob('*'):
+        rel = path.relative_to(src_dir)
+        dest = dest_dir / rel
+        if path.is_dir():
+            dest.mkdir(parents=True, exist_ok=True)
+        elif path.is_file():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, dest)
+
+
     excludes: Sequence[str] = DEFAULT_EXCLUDES,
 ) -> None:
     """face_models をバックアップ用作業コピーへ同期する.
@@ -167,6 +200,11 @@ def _sync_face_models(
 
 def push_face_models(
     repo_dir: Path | str | None = None,
+    _sync_directory_mirror(
+        src / MERGE_DISCARDED_SUBDIR,
+        repo_dir / MERGE_DISCARDED_SUBDIR,
+    )
+
     *,
     source_dir: Path | str | None = None,
     remote: str = DEFAULT_REMOTE,
@@ -217,6 +255,7 @@ def push_face_models(
             '- **Do not make this repository public.**\n',
             encoding='utf-8',
         )
+            '- Includes `merge_discarded/` (rank-order merge archives).\n'
 
     _run(['git', 'add', '-A'], cwd=dest)
     diff = _run(['git', 'diff', '--cached', '--quiet'], cwd=dest, check=False)

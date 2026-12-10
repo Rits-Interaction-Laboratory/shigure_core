@@ -105,8 +105,6 @@ def _setup_nodes(context):
             is_debug,
             {
                 'save_registration': save_registration,
-                'face_models_backup_repo': face_models_backup_repo,
-                'push_face_models_after_rank_order_merge': save_registration,
                 'rank_order_merge_require_approval': save_registration,
             },
         ]),

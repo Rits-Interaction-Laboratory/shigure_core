@@ -25,6 +25,7 @@ from shigure_core.util import compressed_depth_util, pose_key_points_util
 from shigure_core.util.face_models_dir import (
     DebugNewUserLabelState,
     get_face_models_dir,
+    is_auto_numbered_user_id,
     pending_user_id_from_face_name,
 )
 from shigure_core.util.user_profiles import (
@@ -437,7 +438,10 @@ class PeopleTrackingNode(ImagePreviewNode):
 
         if new_user_name != 'none':
             self.confirmed_users[update_people_id] = new_user_name
-            if new_user_name.startswith('user_new'):
+            if (
+                is_auto_numbered_user_id(new_user_name)
+                or new_user_name.startswith('user_new')
+            ):
                 self.existing_users_at_startup.add(new_user_name)
 
     def can_save_profile(self, people_id, user_name):

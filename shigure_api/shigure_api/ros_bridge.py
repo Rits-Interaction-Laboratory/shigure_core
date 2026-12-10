@@ -61,7 +61,7 @@ def request_rank_order_merge_decision(
     request_id: str,
     approve: bool,
     *,
-    timeout_sec: float = 30.0,
+    timeout_sec: float = 180.0,
 ) -> Tuple[bool, str]:
     """FastAPI から people_recognition のマージ承認サービスを呼ぶ."""
     bridge = _ros_event_bridge
@@ -101,6 +101,10 @@ class RosEventBridge(Node):
         self._face_models_signature = face_models_signature(FACE_MODELS_DIR)
         self._lock = threading.Lock()
         self._merge_decision_queue: queue.Queue = queue.Queue()
+        # タイマー内で同期 call() すると executor が塞がりデッドロックするため 1 件ずつ async。
+        self._merge_decision_inflight: Optional[
+            Tuple[object, threading.Event, Dict[str, object]]
+        ] = None
         self._merge_decision_client = self.create_client(
             DecideRankOrderMerge,
             DECIDE_RANK_ORDER_MERGE_SERVICE,
@@ -208,7 +212,7 @@ class RosEventBridge(Node):
         request_id: str,
         approve: bool,
         *,
-        timeout_sec: float = 30.0,
+        timeout_sec: float = 180.0,
     ) -> Tuple[bool, str]:
         """別スレッドからマージ承認サービスを同期呼び出しする."""
         event = threading.Event()
@@ -223,7 +227,27 @@ class RosEventBridge(Node):
             return False, 'timeout waiting for merge decision'
         return bool(result['success']), str(result['message'])
 
+    def _finish_merge_decision_inflight(self) -> None:
+        inflight = self._merge_decision_inflight
+        if inflight is None:
+            return
+        future, event, result = inflight
+        if not future.done():
+            return
+        try:
+            resp = future.result()
+            result['success'] = resp.success
+            result['message'] = resp.message
+        except Exception as exc:
+            result['success'] = False
+            result['message'] = str(exc)
+        event.set()
+        self._merge_decision_inflight = None
+
     def _process_merge_decision_queue(self) -> None:
+        self._finish_merge_decision_inflight()
+        if self._merge_decision_inflight is not None:
+            return
         while True:
             try:
                 request_id, approve, event, result = (
@@ -240,13 +264,14 @@ class RosEventBridge(Node):
             req.request_id = request_id
             req.approve = approve
             try:
-                resp = self._merge_decision_client.call(req)
-                result['success'] = resp.success
-                result['message'] = resp.message
+                future = self._merge_decision_client.call_async(req)
             except Exception as exc:
                 result['success'] = False
                 result['message'] = str(exc)
-            event.set()
+                event.set()
+                continue
+            self._merge_decision_inflight = (future, event, result)
+            break
 
     def _emit_entry(self, entry) -> None:
         if self._on_entry is None:
