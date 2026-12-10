@@ -28,17 +28,51 @@ def canonical_user_id(user_id: str) -> str:
     return user_id
 
 
-def debug_label_for_face_name(face_name: str) -> str:
-    """デバッグ画像オーバーレイ用の face_name ラベルを返す.
+class DebugNewUserLabelState:
+    """デバッグ枠ラベル: user_new* は初回在室はそのまま、一度ロスト後は user_N 表記.
 
-    ``user_new*`` / ``user_new*?`` は ``user_*`` / ``user_*?`` に揃える。
-    それ以外の user_id は ? の有無を保ったまま変更しない。
+    ディスク上のフォルダ名（user_newN のまま）は変更しない。表示のみ切り替える。
     """
+
+    def __init__(self) -> None:
+        self._visible_pending: Set[str] = set()
+        self._show_canonical: Set[str] = set()
+
+    def update_visible_pending_users(self, pending_ids: Set[str]) -> None:
+        """フレームごとに画面上の user_newN 集合を渡す."""
+        lost = self._visible_pending - pending_ids
+        self._show_canonical |= lost
+        self._visible_pending = set(pending_ids)
+
+    def label_for_face_name(self, face_name: str) -> str:
+        """face_name をデバッグ表示用文字列へ変換する."""
+        if not face_name:
+            return face_name
+        tentative = face_name.endswith('?')
+        base = face_name[:-1] if tentative else face_name
+        if is_pending_new_user_id(base) and base in self._show_canonical:
+            base = canonical_user_id(base)
+        return base + ('?' if tentative else '')
+
+
+def pending_user_id_from_face_name(face_name: str) -> Optional[str]:
+    """face_name から user_newN を取り出す。該当しなければ None."""
     if not face_name:
-        return face_name
-    if face_name.endswith('?'):
-        return canonical_user_id(face_name[:-1]) + '?'
-    return canonical_user_id(face_name)
+        return None
+    base = face_name[:-1] if face_name.endswith('?') else face_name
+    if is_pending_new_user_id(base):
+        return base
+    return None
+
+
+def collect_visible_pending_user_ids(face_names: List[str]) -> Set[str]:
+    """複数 face_name から画面上の user_newN 集合を作る."""
+    pending: Set[str] = set()
+    for face_name in face_names:
+        user_id = pending_user_id_from_face_name(face_name)
+        if user_id is not None:
+            pending.add(user_id)
+    return pending
 
 
 def auto_numbered_user_index(user_id: str) -> Optional[int]:

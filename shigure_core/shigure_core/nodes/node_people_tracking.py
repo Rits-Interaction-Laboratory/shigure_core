@@ -23,8 +23,9 @@ from shigure_core.nodes.people_tracking.logic import PeopleTrackingLogic
 from shigure_core.nodes.people_tracking.tracking_info import TrackingInfo
 from shigure_core.util import compressed_depth_util, pose_key_points_util
 from shigure_core.util.face_models_dir import (
-    debug_label_for_face_name,
+    DebugNewUserLabelState,
     get_face_models_dir,
+    pending_user_id_from_face_name,
 )
 from shigure_core.util.user_profiles import (
     UserProfileStore,
@@ -198,6 +199,7 @@ class PeopleTrackingNode(ImagePreviewNode):
             else Path(profiles_json_raw.strip())
         )
         self._user_profiles = UserProfileStore(profiles_path)
+        self._debug_user_label_state = DebugNewUserLabelState()
         if self.enable_user_profile_caption:
             self.get_logger().info(f'User profile captions: {profiles_path}')
 
@@ -576,6 +578,18 @@ class PeopleTrackingNode(ImagePreviewNode):
         if not publish_web and not self.is_debug_mode:
             return
 
+        pending_visible: set = set()
+        for people_id in self.tracking_info.get_alive_ids():
+            face_name = self.resolve_face_name(people_id)
+            pending_id = pending_user_id_from_face_name(face_name)
+            if pending_id is None:
+                confirmed = self.confirmed_users.get(people_id, '')
+                pending_id = pending_user_id_from_face_name(confirmed)
+            if pending_id is not None:
+                pending_visible.add(pending_id)
+        self._debug_user_label_state.update_visible_pending_users(
+            pending_visible
+        )
         self._draw_overlay(color_img, published_msg)
         self.print_fps(color_img)
 
@@ -627,10 +641,14 @@ class PeopleTrackingNode(ImagePreviewNode):
                 label = f'ID : {people_id_num}'
             elif face_name.endswith('?'):
                 color = (0, 0, 255)      # 赤(BGR)：暫定
-                label = debug_label_for_face_name(face_name)
+                label = self._debug_user_label_state.label_for_face_name(
+                    face_name
+                )
             else:
                 color = (255, 0, 0)      # 青(BGR)：確定
-                label = debug_label_for_face_name(face_name)
+                label = self._debug_user_label_state.label_for_face_name(
+                    face_name
+                )
             cv2.circle(color_img, (x, y), 5, color, thickness=-1)
             cv2.rectangle(color_img, (left, top), (right, bottom), color, thickness=3)
             text_w, text_h = cv2.getTextSize(label,
