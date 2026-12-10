@@ -8,6 +8,8 @@ from typing import Any, Dict, Literal, Optional
 from pydantic import BaseModel, Field
 
 from shigure_core.util.face_models_dir import (
+    ConfirmationKind,
+    RegistrationPhase,
     is_auto_numbered_user_id,
     is_pending_new_user_id,
 )
@@ -30,6 +32,10 @@ class UserEvent(BaseModel):
     score: Optional[float] = None
     message: str
     timestamp: str = Field(default_factory=lambda: _now_iso())
+    # 連番 user のみ。初回骨格での新規登録確定 vs 別骨格での再確定。
+    registration_phase: Optional[RegistrationPhase] = None
+    # new_numbered=初回連番登録 / existing_numbered=既存連番 / named_existing=名前付き既存。
+    confirmation_kind: Optional[ConfirmationKind] = None
 
 
 class UserSummary(BaseModel):
@@ -48,6 +54,8 @@ class UserEntered(BaseModel):
     user_id: str
     display_name: str
     entered_at: str
+    registration_phase: Optional[RegistrationPhase] = None
+    confirmation_kind: Optional[ConfirmationKind] = None
 
 
 class ContactCandidate(BaseModel):
@@ -141,22 +149,37 @@ def entry_from_dictionary_update(
     people_id: str,
     name: str,
     entered_at: str,
+    registration_phase: Optional[RegistrationPhase] = None,
+    confirmation_kind: Optional[ConfirmationKind] = None,
 ) -> Optional[UserEntered]:
     """確定または新規登録のときだけ入室通知を作る.
 
     登録失敗（name が空または none）のときは None。
     """
-    event = event_from_dictionary_update(people_id, name)
+    event = event_from_dictionary_update(
+        people_id,
+        name,
+        registration_phase=registration_phase,
+        confirmation_kind=confirmation_kind,
+    )
     if event is None or event.type not in ('user_registered', 'user_confirmed'):
         return None
     return UserEntered(
         user_id=event.user_id,
         display_name=display_name_from_user_id(event.user_id),
         entered_at=entered_at,
+        registration_phase=event.registration_phase,
+        confirmation_kind=event.confirmation_kind,
     )
 
 
-def event_from_dictionary_update(people_id: str, name: str) -> Optional[UserEvent]:
+def event_from_dictionary_update(
+    people_id: str,
+    name: str,
+    *,
+    registration_phase: Optional[RegistrationPhase] = None,
+    confirmation_kind: Optional[ConfirmationKind] = None,
+) -> Optional[UserEvent]:
     if not name or name == 'none':
         return UserEvent(
             type='registration_failed',
@@ -164,12 +187,42 @@ def event_from_dictionary_update(people_id: str, name: str) -> Optional[UserEven
             people_id=people_id,
             message=f'ユーザー登録に失敗しました（people_id={people_id}）',
         )
+    extra = {
+        'registration_phase': registration_phase,
+        'confirmation_kind': confirmation_kind,
+    }
+    if confirmation_kind == 'new_numbered':
+        return UserEvent(
+            type='user_registered',
+            user_id=name,
+            people_id=people_id,
+            message=f'新規ユーザー {name} が登録されました',
+            **extra,
+        )
+    if confirmation_kind == 'existing_numbered':
+        return UserEvent(
+            type='user_confirmed',
+            user_id=name,
+            people_id=people_id,
+            message=f'既存連番ユーザー {name} として確定しました',
+            **extra,
+        )
+    if confirmation_kind == 'named_existing':
+        return UserEvent(
+            type='user_confirmed',
+            user_id=name,
+            people_id=people_id,
+            message=f'既存ユーザー {name} として認識・確定しました',
+            **extra,
+        )
+    # 後方互換（confirmation_kind 未指定）
     if is_pending_new_user_id(name) or is_auto_numbered_user_id(name):
         return UserEvent(
             type='user_registered',
             user_id=name,
             people_id=people_id,
             message=f'新規ユーザー {name} が登録されました',
+            **extra,
         )
     if name.startswith('user'):
         return UserEvent(
@@ -177,12 +230,14 @@ def event_from_dictionary_update(people_id: str, name: str) -> Optional[UserEven
             user_id=name,
             people_id=people_id,
             message=f'既存ユーザー {name} として認識・確定しました',
+            **extra,
         )
     return UserEvent(
         type='user_confirmed',
         user_id=name,
         people_id=people_id,
         message=f'ユーザー {name} が確定しました',
+        **extra,
     )
 
 

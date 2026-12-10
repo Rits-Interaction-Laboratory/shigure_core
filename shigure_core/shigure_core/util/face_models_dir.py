@@ -6,7 +6,11 @@ import os
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Literal, Optional, Set, Tuple
+
+RegistrationPhase = Literal['first_skeleton', 'returning_skeleton']
+ConfirmationKind = Literal['new_numbered', 'existing_numbered', 'named_existing']
 
 # 正面: '{任意接頭辞}_{連番}' / 横顔: '{任意接頭辞}_profile_{連番}'
 _FRONTAL_STEM_RE = re.compile(r'^(?P<prefix>.+)_(?P<idx>\d+)$')
@@ -38,6 +42,141 @@ def auto_numbered_slot_from_user_id(user_id: str) -> Optional[int]:
     return auto_numbered_user_index(user_id)
 
 
+def numbered_slots_from_face_models_dir(
+    face_models_dir: Path | str,
+) -> Set[int]:
+    """face_models 上に既に存在する連番 user_N のスロット番号集合."""
+    base = Path(face_models_dir)
+    slots: Set[int] = set()
+    if not base.is_dir():
+        return slots
+    for user_dir in base.glob('user_*'):
+        if not user_dir.is_dir():
+            continue
+        idx = auto_numbered_user_index(user_dir.name)
+        if idx is not None:
+            slots.add(idx)
+    return slots
+
+
+@dataclass(frozen=True)
+class UserConfirmationContext:
+    """辞書確定1回分の API 向けメタデータ."""
+
+    registration_phase: Optional[RegistrationPhase]
+    confirmation_kind: ConfirmationKind
+
+
+class NewUserSkeletonPhaseTracker:
+    """連番 user の初回骨格 vs 別骨格再確定を追跡する（デバッグ表示・API 共通）."""
+
+    def __init__(
+        self,
+        numbered_slots_on_disk: Optional[Set[int]] = None,
+    ) -> None:
+        self._slots_on_disk_at_start: Set[int] = set(
+            numbered_slots_on_disk or []
+        )
+        self._slots_became_existing: Set[int] = set()
+        self._first_confirmed_people_by_slot: Dict[int, str] = {}
+        self._returning_slots: Set[int] = set()
+
+    def note_numbered_slot_on_disk(self, slot: int) -> None:
+        """保存完了後など、連番スロットがディスク上に存在するようになったとき."""
+        self._slots_on_disk_at_start.add(slot)
+        self._slots_became_existing.add(slot)
+
+    def _confirmation_kind_for_slot(self, slot: int) -> ConfirmationKind:
+        if (
+            slot in self._slots_on_disk_at_start
+            or slot in self._slots_became_existing
+        ):
+            return 'existing_numbered'
+        return 'new_numbered'
+
+    def record_confirmation(
+        self,
+        people_id: str,
+        user_id: str,
+    ) -> Optional[UserConfirmationContext]:
+        """確定を記録し、骨格フェーズと新規/既存種別を返す."""
+        if not people_id or ',' in people_id:
+            return None
+        if not user_id or user_id == 'none' or not user_id.startswith('user'):
+            return None
+        slot = auto_numbered_slot_from_user_id(user_id)
+        if slot is None:
+            return UserConfirmationContext(
+                registration_phase=None,
+                confirmation_kind='named_existing',
+            )
+        kind = self._confirmation_kind_for_slot(slot)
+        first_pid = self._first_confirmed_people_by_slot.get(slot)
+        if first_pid is None:
+            self._first_confirmed_people_by_slot[slot] = people_id
+            phase: RegistrationPhase = 'first_skeleton'
+        elif first_pid != people_id:
+            self._returning_slots.add(slot)
+            phase = 'returning_skeleton'
+        else:
+            phase = 'first_skeleton'
+        if kind == 'new_numbered':
+            self._slots_became_existing.add(slot)
+        return UserConfirmationContext(
+            registration_phase=phase,
+            confirmation_kind=kind,
+        )
+
+    def phase_for(
+        self,
+        people_id: str,
+        user_id: str,
+    ) -> Optional[RegistrationPhase]:
+        """現在の (people_id, user_id) に対する登録フェーズ（連番のみ）."""
+        if not people_id or ',' in people_id:
+            return None
+        slot = auto_numbered_slot_from_user_id(user_id)
+        if slot is None:
+            return None
+        if slot in self._returning_slots:
+            return 'returning_skeleton'
+        first_pid = self._first_confirmed_people_by_slot.get(slot)
+        if first_pid is None:
+            return 'first_skeleton'
+        if first_pid == people_id:
+            return 'first_skeleton'
+        return 'returning_skeleton'
+
+    def use_canonical_display(
+        self,
+        slot: int,
+        people_id: Optional[str],
+    ) -> bool:
+        """デバッグラベルが user_N（new なし）か."""
+        if slot in self._returning_slots:
+            return True
+        if not people_id or ',' in people_id:
+            return False
+        first_pid = self._first_confirmed_people_by_slot.get(slot)
+        if first_pid is None:
+            return False
+        return first_pid != people_id
+
+    def confirmation_kind_for(
+        self,
+        user_id: str,
+    ) -> Optional[ConfirmationKind]:
+        """user_id の確定種別（連番 / 名前付き）."""
+        if not user_id or user_id == 'none':
+            return None
+        slot = auto_numbered_slot_from_user_id(user_id)
+        if slot is None:
+            if user_id.startswith('user'):
+                return 'named_existing'
+            return None
+        return self._confirmation_kind_for_slot(slot)
+
+
 class DebugNewUserLabelState:
     """デバッグ枠ラベル: 新規連番は初回骨格での確定までは user_newN、別骨格で再確定後は user_N.
 
@@ -46,8 +185,7 @@ class DebugNewUserLabelState:
     """
 
     def __init__(self) -> None:
-        self._first_confirmed_people_by_slot: Dict[int, str] = {}
-        self._show_canonical_slots: Set[int] = set()
+        self._phase = NewUserSkeletonPhaseTracker()
 
     def update_visible_pending_users(self, pending_ids: Set[str]) -> None:
         """後方互換のため残す。表示切替には使わない."""
@@ -55,33 +193,7 @@ class DebugNewUserLabelState:
 
     def register_confirmation(self, people_id: str, user_id: str) -> None:
         """/dictionary_update で確定した (people_id, user_id) を記録する."""
-        if not people_id or ',' in people_id:
-            return
-        if not user_id or user_id == 'none' or not user_id.startswith('user'):
-            return
-        slot = auto_numbered_slot_from_user_id(user_id)
-        if slot is None:
-            return
-        first_pid = self._first_confirmed_people_by_slot.get(slot)
-        if first_pid is None:
-            self._first_confirmed_people_by_slot[slot] = people_id
-        elif first_pid != people_id:
-            self._show_canonical_slots.add(slot)
-
-    def _use_canonical_display(
-        self,
-        slot: int,
-        people_id: Optional[str],
-    ) -> bool:
-        """初回骨格以外（次回以降）なら確定前の暫定ラベルも user_N 表記にする."""
-        if slot in self._show_canonical_slots:
-            return True
-        if not people_id or ',' in people_id:
-            return False
-        first_pid = self._first_confirmed_people_by_slot.get(slot)
-        if first_pid is None:
-            return False
-        return first_pid != people_id
+        self._phase.record_confirmation(people_id, user_id)
 
     def label_for_face_name(
         self,
@@ -95,7 +207,7 @@ class DebugNewUserLabelState:
         base = face_name[:-1] if tentative else face_name
         slot = auto_numbered_slot_from_user_id(base)
         if slot is not None:
-            if self._use_canonical_display(slot, people_id):
+            if self._phase.use_canonical_display(slot, people_id):
                 base = f'user_{slot}'
             else:
                 base = f'user_new{slot}'

@@ -281,7 +281,12 @@ class RosEventBridge(Node):
         except Exception as exc:
             self.get_logger().error(f'Failed to emit entry: {exc}')
 
-    def _maybe_emit_entry(self, msg: DictionaryUpdate) -> None:
+    def _maybe_emit_entry(
+        self,
+        msg: DictionaryUpdate,
+        registration_phase=None,
+        confirmation_kind=None,
+    ) -> None:
         """ユーザー確定（新規登録を含む）の初回だけ入室 JSON を送る."""
         name = msg.name
         people_id = msg.people_id
@@ -295,7 +300,13 @@ class RosEventBridge(Node):
             int(msg.header.stamp.sec),
             int(msg.header.stamp.nanosec),
         )
-        entry = entry_from_dictionary_update(people_id, name, entered_at)
+        entry = entry_from_dictionary_update(
+            people_id,
+            name,
+            entered_at,
+            registration_phase=registration_phase,
+            confirmation_kind=confirmation_kind,
+        )
         if entry is None:
             return
         self.get_logger().info(
@@ -374,17 +385,37 @@ class RosEventBridge(Node):
     def _on_dictionary_update(self, msg: DictionaryUpdate) -> None:
         gap_before_ms = debug_gap_since_last_ms() if _PERF_CONFIRM else 0.0
         t0 = time.perf_counter()
-        event = event_from_dictionary_update(msg.people_id, msg.name)
-        if event is not None:
-            self.get_logger().info(f'Dictionary update: {event.type} user_id={event.user_id}')
-            self._emit(event)
-        self._maybe_emit_entry(msg)
-
+        closed = None
         if self._pca_builder is not None:
-            closed = self._pca_builder.on_dictionary_update(msg.people_id, msg.name)
+            closed = self._pca_builder.on_dictionary_update(
+                msg.people_id,
+                msg.name,
+            )
             if closed is not None:
                 self._emit_pca(segment_closed_to_dict(closed))
 
+        registration_phase = (
+            closed.registration_phase if closed is not None else None
+        )
+        confirmation_kind = (
+            closed.confirmation_kind if closed is not None else None
+        )
+        event = event_from_dictionary_update(
+            msg.people_id,
+            msg.name,
+            registration_phase=registration_phase,
+            confirmation_kind=confirmation_kind,
+        )
+        if event is not None:
+            self.get_logger().info(f'Dictionary update: {event.type} user_id={event.user_id}')
+            self._emit(event)
+        self._maybe_emit_entry(
+            msg,
+            registration_phase=registration_phase,
+            confirmation_kind=confirmation_kind,
+        )
+
+        if self._pca_builder is not None:
             if event is not None and event.type == 'user_registered':
                 self._enqueue_pca_heavy(
                     'rebuild_publish',
