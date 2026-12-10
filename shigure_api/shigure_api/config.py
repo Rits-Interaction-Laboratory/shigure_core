@@ -51,6 +51,15 @@ IPHONE_CAMERA_INFO_TOPIC = os.environ.get(
     '/rs/aligned_depth_to_color/cameraInfo',
 )
 
+RANK_ORDER_MERGE_PROPOSAL_TOPIC = os.environ.get(
+    'SHIGURE_RANK_ORDER_MERGE_PROPOSAL_TOPIC',
+    '/shigure/rank_order_merge_proposal',
+)
+DECIDE_RANK_ORDER_MERGE_SERVICE = os.environ.get(
+    'SHIGURE_DECIDE_RANK_ORDER_MERGE_SERVICE',
+    '/shigure/decide_rank_order_merge',
+)
+
 DICTIONARY_UPDATE_TOPIC = os.environ.get('SHIGURE_DICTIONARY_UPDATE_TOPIC', '/dictionary_update')
 FACE_RECOGNITION_TOPIC = os.environ.get('SHIGURE_FACE_RECOGNITION_TOPIC', '/face_recognition/results')
 FEATURE_INFO_TOPIC = os.environ.get('SHIGURE_FEATURE_INFO_TOPIC', '/feature_info')

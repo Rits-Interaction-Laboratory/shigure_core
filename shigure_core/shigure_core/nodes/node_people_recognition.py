@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 import queue
 import threading
 
@@ -10,13 +10,24 @@ import rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rcl_interfaces.msg import ParameterDescriptor, ParameterType, SetParametersResult, Parameter
 from sensor_msgs.msg import CompressedImage
-from shigure_core_msgs.msg import FaceRecognitionResult, FaceInfo, RecognitionHistory, DictionaryUpdate, FeatureInfo, ProfileFeatureAdd
+from shigure_core_msgs.msg import (
+    FaceRecognitionResult,
+    FaceInfo,
+    RecognitionHistory,
+    DictionaryUpdate,
+    FeatureInfo,
+    ProfileFeatureAdd,
+    RankOrderMergeProposal,
+)
+from shigure_core_msgs.srv import DecideRankOrderMerge
+from std_msgs.msg import Header
 
 import os
 import glob
 import hashlib
 import json
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from PIL import Image
@@ -89,6 +100,8 @@ REGISTRATION_MEMO_PATH = os.path.join(DIRECTORY, 'registration_memo.jsonl')
 RANK_ORDER_MERGE_MEMO_PATH = os.path.join(
     DIRECTORY, 'rank_order_merge_memo.jsonl'
 )
+RANK_ORDER_MERGE_PROPOSAL_TOPIC = '/shigure/rank_order_merge_proposal'
+DECIDE_RANK_ORDER_MERGE_SERVICE = '/shigure/decide_rank_order_merge'
 
 
 @dataclass
@@ -101,6 +114,17 @@ class _SaveFeaturesJob:
     source: str
     people_id: str
     face_id: str
+
+
+@dataclass
+class _PendingRankOrderMerge:
+    """フロント承認待ちの rank-order マージ提案."""
+
+    request_id: str
+    trigger_user: str
+    source_user: str
+    target_user: str
+    people_id: str
 
 
 class PeopleRecognitionNode(ImagePreviewNode):
@@ -183,6 +207,24 @@ class PeopleRecognitionNode(ImagePreviewNode):
             .string_value
         )
 
+        merge_approval_desc = ParameterDescriptor(
+            type=ParameterType.PARAMETER_BOOL,
+            description=(
+                'true のとき rank-order マージ前にフロントへ提案を出し、'
+                '承認後にのみマージする。false なら従来どおり自動マージ。'
+            ),
+        )
+        self.declare_parameter(
+            'rank_order_merge_require_approval',
+            True,
+            merge_approval_desc,
+        )
+        self.rank_order_merge_require_approval: bool = (
+            self.get_parameter('rank_order_merge_require_approval')
+            .get_parameter_value()
+            .bool_value
+        )
+
         # 基底クラスの _on_set_parameters は上書きせず、専用コールバックを追加登録する。
         self.add_on_set_parameters_callback(self._on_set_parameters_people_recognition)
         self.get_logger().info('SaveRegistration : ' + str(self.save_registration))
@@ -191,6 +233,10 @@ class PeopleRecognitionNode(ImagePreviewNode):
             'PushFaceModelsAfterRankOrderMerge : '
             f'{self.push_face_models_after_rank_order_merge} '
             f'repo={self.face_models_backup_repo}'
+        )
+        self.get_logger().info(
+            f'RankOrderMergeRequireApproval : '
+            f'{self.rank_order_merge_require_approval}'
         )
 
         # QoS Settings
@@ -210,6 +256,17 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self.update_pub = self.create_publisher(DictionaryUpdate, '/dictionary_update', 10)
         # 描画ノード (node_feature_plot) 用に特徴ベクトルを配信
         self.feature_pub = self.create_publisher(FeatureInfo, '/feature_info', 10)
+        self._rank_order_merge_proposal_pub = self.create_publisher(
+            RankOrderMergeProposal,
+            RANK_ORDER_MERGE_PROPOSAL_TOPIC,
+            10,
+        )
+        self.create_service(
+            DecideRankOrderMerge,
+            DECIDE_RANK_ORDER_MERGE_SERVICE,
+            self._handle_decide_rank_order_merge,
+        )
+        self._pending_rank_order_merges: Dict[str, _PendingRankOrderMerge] = {}
 
         # モデルロード #############################################################
         self.face_analyzer = FaceAnalyzer()
@@ -288,17 +345,27 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 user_name = job.user_name
                 if self.save_registration and is_pending_new_user_id(user_name):
                     self._rank_order_graph = None
-                    merged = self._try_rank_order_merge_after_new_user(
-                        user_name
-                    )
+                    plans = self._plan_rank_order_merge(user_name)
+                    if plans and self.rank_order_merge_require_approval:
+                        self._offer_rank_order_merge_approval(
+                            user_name,
+                            plans,
+                            job.people_id,
+                        )
+                    elif plans:
+                        merged = self._execute_rank_order_merge_plans(
+                            user_name,
+                            plans,
+                        )
                 if not merged:
                     if self.save_registration and is_pending_new_user_id(
                         user_name
                     ):
-                        user_name = self._canonicalize_pending_user_on_disk(
-                            user_name,
-                            job.people_id,
-                        )
+                        if not self._has_pending_rank_order_merge(user_name):
+                            user_name = self._canonicalize_pending_user_on_disk(
+                                user_name,
+                                job.people_id,
+                            )
                     self.rebuild_pca_model_on_disk()
         except Exception as exc:
             self.get_logger().error(
@@ -315,8 +382,11 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self._rank_order_graph = graph
         return graph
 
-    def _try_rank_order_merge_after_new_user(self, trigger_user: str) -> bool:
-        """user_new* 保存後に rank-order で既存ユーザーへ事後マージする."""
+    def _plan_rank_order_merge(
+        self,
+        trigger_user: str,
+    ) -> List[Tuple[str, str]]:
+        """user_new* 保存後の rank-order マージ計画を返す."""
         try:
             graph = self._get_rank_order_graph()
             plans = find_merge_plans_for_new_user(
@@ -328,76 +398,227 @@ class PeopleRecognitionNode(ImagePreviewNode):
             self.get_logger().error(
                 f'[rank_order] plan failed for {trigger_user}: {exc}'
             )
-            return False
+            return []
         if not plans:
             self.get_logger().info(
                 f'[rank_order] no merge for {trigger_user}'
             )
-            return False
+        return plans
 
-        merged_any = False
-        executed_merges: list = []
-        for source_user, target_user in plans:
-            if source_user == target_user:
-                continue
-            try:
-                moved, discarded, archive_dir = merge_user_on_disk(
-                    Path(DIRECTORY),
-                    source_user,
-                    target_user,
-                    max_frontal=MAX_FEATURES_PER_USER,
+    def _has_pending_rank_order_merge(self, source_user: str) -> bool:
+        with self._dict_lock:
+            return any(
+                p.source_user == source_user
+                for p in self._pending_rank_order_merges.values()
+            )
+
+    def _offer_rank_order_merge_approval(
+        self,
+        trigger_user: str,
+        plans: List[Tuple[str, str]],
+        people_id: str,
+    ) -> None:
+        """マージ計画をフロントへ提案し、承認待ちキューへ載せる."""
+        proposals: list = []
+        stamp = self.get_clock().now().to_msg()
+        with self._dict_lock:
+            for source_user, target_user in plans:
+                if source_user == target_user:
+                    continue
+                request_id = str(uuid.uuid4())
+                pending = _PendingRankOrderMerge(
+                    request_id=request_id,
+                    trigger_user=trigger_user,
+                    source_user=source_user,
+                    target_user=target_user,
+                    people_id=people_id,
                 )
-            except Exception as exc:
-                self.get_logger().error(
-                    f'[rank_order] merge {source_user} -> {target_user} '
-                    f'failed: {exc}'
-                )
-                continue
-            if moved > 0 or discarded > 0:
-                merged_any = True
-                executed_merges.append({
+                self._pending_rank_order_merges[request_id] = pending
+                msg = RankOrderMergeProposal()
+                msg.header = Header(stamp=stamp)
+                msg.request_id = request_id
+                msg.trigger_user = trigger_user
+                msg.source_user = source_user
+                msg.target_user = target_user
+                self._rank_order_merge_proposal_pub.publish(msg)
+                proposals.append({
+                    'request_id': request_id,
                     'source_user': source_user,
                     'target_user': target_user,
-                    'moved_frontal': moved,
-                    'discarded_frontal': discarded,
-                    'discard_archive_dir': archive_dir,
                 })
                 self.get_logger().info(
-                    f'[rank_order] merged {source_user} -> {target_user} '
-                    f'(moved={moved}, discarded={discarded}, '
-                    f'archive={archive_dir})'
+                    f'[rank_order] merge proposal {source_user} -> '
+                    f'{target_user} request_id={request_id}'
                 )
-            else:
-                self.get_logger().info(
-                    f'[rank_order] skip disk merge {source_user} -> '
-                    f'{target_user} (empty source)'
-                )
+        if proposals:
+            self.append_rank_order_merge_memo(
+                trigger_user=trigger_user,
+                plans=plans,
+                executed_merges=[],
+                decision='awaiting_approval',
+                proposals=proposals,
+            )
 
-        if not merged_any:
-            return False
+    def _merge_single_user_on_disk(
+        self,
+        source_user: str,
+        target_user: str,
+    ) -> Optional[dict]:
+        """1組の (source, target) をディスク上でマージする."""
+        if source_user == target_user:
+            return None
+        try:
+            moved, discarded, archive_dir = merge_user_on_disk(
+                Path(DIRECTORY),
+                source_user,
+                target_user,
+                max_frontal=MAX_FEATURES_PER_USER,
+            )
+        except Exception as exc:
+            self.get_logger().error(
+                f'[rank_order] merge {source_user} -> {target_user} '
+                f'failed: {exc}'
+            )
+            return None
+        if moved == 0 and discarded == 0:
+            self.get_logger().info(
+                f'[rank_order] skip disk merge {source_user} -> '
+                f'{target_user} (empty source)'
+            )
+            return None
+        self.get_logger().info(
+            f'[rank_order] merged {source_user} -> {target_user} '
+            f'(moved={moved}, discarded={discarded}, '
+            f'archive={archive_dir})'
+        )
+        return {
+            'source_user': source_user,
+            'target_user': target_user,
+            'moved_frontal': moved,
+            'discarded_frontal': discarded,
+            'discard_archive_dir': archive_dir,
+        }
 
+    def _finalize_rank_order_merge(
+        self,
+        trigger_user: str,
+        plans: List[Tuple[str, str]],
+        executed_merges: list,
+        *,
+        decision: str,
+        request_id: Optional[str] = None,
+        proposals: Optional[list] = None,
+    ) -> None:
+        """マージ後の辞書再読込・メモ・必要なら push."""
+        if executed_merges:
+            with self._dict_lock:
+                for source_user, _ in plans:
+                    self.dictionary.pop(source_user, None)
+                    self.profile_dictionary.pop(source_user, None)
+                    self._disk_backed_users.discard(source_user)
+                self.reload_dictionary_from_disk(force=True)
+                self.rebuild_saved_hashes()
+                self._face_models_signature = face_models_signature(DIRECTORY)
+                self._rank_order_graph = None
+            self.rebuild_pca_model_on_disk()
+            self._push_face_models_after_rank_order_merge(trigger_user)
+            self.get_logger().info(
+                f'[rank_order] dictionary reloaded after merge '
+                f'(trigger={trigger_user})'
+            )
         self.append_rank_order_merge_memo(
             trigger_user=trigger_user,
             plans=plans,
             executed_merges=executed_merges,
+            decision=decision,
+            request_id=request_id,
+            proposals=proposals,
         )
 
-        with self._dict_lock:
-            for source_user, _ in plans:
-                self.dictionary.pop(source_user, None)
-                self.profile_dictionary.pop(source_user, None)
-                self._disk_backed_users.discard(source_user)
-            self.reload_dictionary_from_disk(force=True)
-            self.rebuild_saved_hashes()
-            self._face_models_signature = face_models_signature(DIRECTORY)
-            self._rank_order_graph = None
-        self.rebuild_pca_model_on_disk()
-        self._push_face_models_after_rank_order_merge(trigger_user)
-        self.get_logger().info(
-            f'[rank_order] dictionary reloaded after merge '
-            f'(trigger={trigger_user})'
+    def _execute_rank_order_merge_plans(
+        self,
+        trigger_user: str,
+        plans: List[Tuple[str, str]],
+    ) -> bool:
+        """rank-order 計画を即時マージする（自動マージモード）."""
+        executed_merges: list = []
+        for source_user, target_user in plans:
+            row = self._merge_single_user_on_disk(source_user, target_user)
+            if row is not None:
+                executed_merges.append(row)
+        if not executed_merges:
+            return False
+        self._finalize_rank_order_merge(
+            trigger_user,
+            plans,
+            executed_merges,
+            decision='executed_auto',
         )
         return True
+
+    def _handle_decide_rank_order_merge(
+        self,
+        request: DecideRankOrderMerge.Request,
+        response: DecideRankOrderMerge.Response,
+    ) -> DecideRankOrderMerge.Response:
+        """フロント承認 / 拒否を受け取りマージする."""
+        request_id = (request.request_id or '').strip()
+        if not request_id:
+            response.success = False
+            response.message = 'request_id is required'
+            return response
+        with self._dict_lock:
+            pending = self._pending_rank_order_merges.pop(request_id, None)
+        if pending is None:
+            response.success = False
+            response.message = f'unknown request_id: {request_id}'
+            return response
+
+        plans = [(pending.source_user, pending.target_user)]
+        if request.approve:
+            row = self._merge_single_user_on_disk(
+                pending.source_user,
+                pending.target_user,
+            )
+            if row is None:
+                response.success = False
+                response.message = 'disk merge produced no changes'
+                self._canonicalize_pending_user_on_disk(
+                    pending.source_user,
+                    pending.people_id,
+                )
+                self.rebuild_pca_model_on_disk()
+                return response
+            self._finalize_rank_order_merge(
+                pending.trigger_user,
+                plans,
+                [row],
+                decision='executed_approved',
+                request_id=request_id,
+            )
+            response.success = True
+            response.message = 'merged'
+            return response
+
+        self._canonicalize_pending_user_on_disk(
+            pending.source_user,
+            pending.people_id,
+        )
+        self.rebuild_pca_model_on_disk()
+        self.append_rank_order_merge_memo(
+            trigger_user=pending.trigger_user,
+            plans=plans,
+            executed_merges=[],
+            decision='rejected',
+            request_id=request_id,
+        )
+        self.get_logger().info(
+            f'[rank_order] merge rejected {pending.source_user} -> '
+            f'{pending.target_user} request_id={request_id}'
+        )
+        response.success = True
+        response.message = 'rejected'
+        return response
 
     def _push_face_models_after_rank_order_merge(self, trigger_user: str) -> None:
         """マージ後の face_models（merge_discarded 含む）をバックアップ repo へ push."""
@@ -561,6 +782,12 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 self.face_models_backup_repo = str(param.value)
                 self.get_logger().info(
                     f'face_models_backup_repo={self.face_models_backup_repo}'
+                )
+            elif param.name == 'rank_order_merge_require_approval':
+                self.rank_order_merge_require_approval = bool(param.value)
+                self.get_logger().info(
+                    'RankOrderMergeRequireApproval : '
+                    f'{self.rank_order_merge_require_approval}'
                 )
         return SetParametersResult(successful=True)
 
@@ -1211,6 +1438,9 @@ class PeopleRecognitionNode(ImagePreviewNode):
         trigger_user: str,
         plans: list,
         executed_merges: list,
+        decision: str = 'executed',
+        request_id: Optional[str] = None,
+        proposals: Optional[list] = None,
     ) -> None:
         """rank-order マージ履歴を jsonl へ追記する (定時 push でバックアップ)."""
         memo = {
@@ -1219,12 +1449,17 @@ class PeopleRecognitionNode(ImagePreviewNode):
             'algorithm': 'rank_order_Dm',
             'rank_order_k': RANK_ORDER_K,
             'rank_order_dm_threshold': RANK_ORDER_DM_THRESHOLD,
+            'decision': decision,
             'planned_merges': [
                 {'source_user': source, 'target_user': target}
                 for source, target in plans
             ],
             'executed_merges': executed_merges,
         }
+        if request_id:
+            memo['request_id'] = request_id
+        if proposals:
+            memo['proposals'] = proposals
         os.makedirs(os.path.dirname(RANK_ORDER_MERGE_MEMO_PATH), exist_ok=True)
         with open(RANK_ORDER_MERGE_MEMO_PATH, 'a', encoding='utf-8') as memo_file:
             memo_file.write(json.dumps(memo, ensure_ascii=False) + '\n')

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import AsyncIterator, List, Optional, Set
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from shigure_api.config import (
@@ -212,9 +213,76 @@ class UserNamesHub:
             self._clients.discard(websocket)
 
 
+class RankOrderMergeDecisionBody(BaseModel):
+    """rank-order マージ提案への応答."""
+
+    request_id: str = Field(..., min_length=1)
+    approve: bool
+
+
+class RankOrderMergeProposalHub:
+    """rank-order マージ提案を WebSocket で配信する."""
+
+    def __init__(self) -> None:
+        self._clients: Set[WebSocket] = set()
+        self._lock = asyncio.Lock()
+        self._thread_queue: queue.Queue[dict] = queue.Queue()
+        self._pending: List[dict] = []
+        self._pending_limit = 50
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        asyncio.create_task(self._broadcast_loop())
+
+    def enqueue(self, payload: dict) -> None:
+        self._thread_queue.put_nowait(payload)
+
+    async def _broadcast_loop(self) -> None:
+        while True:
+            payload = await asyncio.to_thread(self._thread_queue.get)
+            self._pending.append(payload)
+            if len(self._pending) > self._pending_limit:
+                self._pending = self._pending[-self._pending_limit:]
+            await self.broadcast([payload])
+
+    async def broadcast(self, payloads: List[dict]) -> None:
+        async with self._lock:
+            dead: List[WebSocket] = []
+            for ws in self._clients:
+                try:
+                    for payload in payloads:
+                        await ws.send_json(payload)
+                except Exception:
+                    dead.append(ws)
+            for ws in dead:
+                self._clients.discard(ws)
+
+    async def connect(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        async with self._lock:
+            self._clients.add(websocket)
+            snapshot = list(self._pending)
+        for item in snapshot:
+            await websocket.send_json(item)
+
+    async def disconnect(self, websocket: WebSocket) -> None:
+        async with self._lock:
+            self._clients.discard(websocket)
+
+    def pending_proposals(self) -> List[dict]:
+        return list(self._pending)
+
+    def remove_proposal(self, request_id: str) -> None:
+        self._pending = [
+            p for p in self._pending if p.get('request_id') != request_id
+        ]
+
+
 hub = EventHub()
 entry_hub = EntryHub()
 user_names_hub = UserNamesHub()
+rank_order_merge_hub = RankOrderMergeProposalHub()
 pca_hub = PcaPlotHub()
 tracking_debug_hub = TrackingDebugHub()
 pca_builder: PcaPlotStateBuilder | None = None
@@ -301,6 +369,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await hub.start()
     await entry_hub.start()
     await user_names_hub.start()
+    await rank_order_merge_hub.start()
     await pca_hub.start()
     await tracking_debug_hub.start()
     yield
@@ -451,6 +520,37 @@ def create_app() -> FastAPI:
         _verify_api_key(x_api_key)
         return list_user_names(FACE_MODELS_DIR)
 
+    @app.get('/api/rank_order_merge/proposals')
+    def get_rank_order_merge_proposals(
+        x_api_key: str | None = Header(default=None, alias='X-API-Key'),
+    ) -> dict:
+        """承認待ちの rank-order マージ提案一覧（再接続時のスナップショット用）。"""
+        _verify_api_key(x_api_key)
+        return {'proposals': rank_order_merge_hub.pending_proposals()}
+
+    @app.post('/api/rank_order_merge/decision')
+    def post_rank_order_merge_decision(
+        body: RankOrderMergeDecisionBody,
+        x_api_key: str | None = Header(default=None, alias='X-API-Key'),
+    ) -> dict:
+        """マージ提案を承認または拒否する（people_recognition へ転送）。"""
+        _verify_api_key(x_api_key)
+        from shigure_api.ros_bridge import request_rank_order_merge_decision
+
+        success, message = request_rank_order_merge_decision(
+            body.request_id,
+            body.approve,
+        )
+        if not success:
+            raise HTTPException(status_code=409, detail=message)
+        rank_order_merge_hub.remove_proposal(body.request_id)
+        return {
+            'ok': True,
+            'request_id': body.request_id,
+            'approve': body.approve,
+            'message': message,
+        }
+
     @app.get('/contacts', response_model=List[ContactCandidate])
     def list_contacts(
         date_from: datetime = Query(alias='from', description='時間窓の開始 (ISO8601)'),
@@ -546,6 +646,23 @@ def create_app() -> FastAPI:
             pass
         finally:
             await user_names_hub.disconnect(websocket)
+
+    @app.websocket('/ws/rank_order_merge')
+    async def ws_rank_order_merge(websocket: WebSocket) -> None:
+        """rank-order マージ提案をリアルタイム配信する."""
+        if API_KEY:
+            key = websocket.query_params.get('api_key')
+            if key != API_KEY:
+                await websocket.close(code=4401, reason='Invalid API key')
+                return
+        await rank_order_merge_hub.connect(websocket)
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await rank_order_merge_hub.disconnect(websocket)
 
     @app.websocket('/ws/pca_plot')
     async def ws_pca_plot(websocket: WebSocket) -> None:

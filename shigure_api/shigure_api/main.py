@@ -79,6 +79,11 @@ def main() -> None:
             list_user_names(config.FACE_MODELS_DIR, extra_user_id=entry.user_id)
         )
 
+    from shigure_api.app import rank_order_merge_hub
+
+    def on_rank_order_merge_proposal(payload: dict) -> None:
+        rank_order_merge_hub.enqueue(payload)
+
     iphone_ingress_thread = threading.Thread(
         target=run_iphone_image_ingress,
         args=(stop_event,),
@@ -96,6 +101,7 @@ def main() -> None:
             'on_tracking_debug': on_tracking_debug,
             'on_recognition_scores': on_recognition_scores,
             'on_entry': on_entry,
+            'on_rank_order_merge_proposal': on_rank_order_merge_proposal,
         },
         name='shigure_ros_bridge',
         daemon=True,
@@ -111,6 +117,7 @@ def main() -> None:
         f'WebSocket: ws://{args.host}:{args.port}/ws/events  '
         f'Entries: ws://{args.host}:{args.port}/ws/entries  '
         f'User names: ws://{args.host}:{args.port}/ws/user_names  '
+        f'Rank-order merge: ws://{args.host}:{args.port}/ws/rank_order_merge  '
         f'PCA plot: ws://{args.host}:{args.port}/ws/pca_plot  '
         f'Tracking debug: ws://{args.host}:{args.port}/ws/tracking_debug  '
         f'Tracking debug stats: ws://{args.host}:{args.port}/ws/tracking_debug_stats  '

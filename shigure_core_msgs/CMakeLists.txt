@@ -51,6 +51,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/FeatureInfo.msg"
   "msg/DebugImage.msg"
   "msg/ProfileFeatureAdd.msg"
+  "msg/RankOrderMergeProposal.msg"
+  "srv/DecideRankOrderMerge.srv"
   DEPENDENCIES builtin_interfaces std_msgs sensor_msgs
 )
 

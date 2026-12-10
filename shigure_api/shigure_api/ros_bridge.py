@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
@@ -15,16 +16,20 @@ from shigure_core_msgs.msg import (
     FaceRecognitionResult,
     FeatureInfo,
     PoseKeyPointsList,
+    RankOrderMergeProposal,
     RecognitionHistory,
 )
+from shigure_core_msgs.srv import DecideRankOrderMerge
 
 from shigure_api.config import (
+    DECIDE_RANK_ORDER_MERGE_SERVICE,
     DICTIONARY_UPDATE_TOPIC,
     FACE_RECOGNITION_TOPIC,
     FEATURE_INFO_TOPIC,
     FACE_MODELS_DIR,
     PEOPLE_DETECTION_TOPIC,
     PRESENCE_TICK_SEC,
+    RANK_ORDER_MERGE_PROPOSAL_TOPIC,
     RECOGNITION_DEBOUNCE_SEC,
     RECOGNITION_HISTORY_TOPIC,
     RECOGNITION_SCORE_THRESHOLD,
@@ -34,6 +39,7 @@ from shigure_api.events import (
     entry_from_dictionary_update,
     event_from_dictionary_update,
     event_from_face_recognition,
+    rank_order_merge_proposal_to_dict,
     recognition_scores_to_dict,
     ros_stamp_to_jst_iso,
 )
@@ -48,6 +54,25 @@ from shigure_api.perf_confirm import perf_log as _perf_confirm_log
 from shigure_api.pca_worker import PcaHeavyWorker
 from shigure_core.util.face_models_dir import face_models_signature
 
+_ros_event_bridge: Optional['RosEventBridge'] = None
+
+
+def request_rank_order_merge_decision(
+    request_id: str,
+    approve: bool,
+    *,
+    timeout_sec: float = 30.0,
+) -> Tuple[bool, str]:
+    """FastAPI から people_recognition のマージ承認サービスを呼ぶ."""
+    bridge = _ros_event_bridge
+    if bridge is None:
+        return False, 'ROS bridge not ready'
+    return bridge.invoke_rank_order_merge_decision(
+        request_id,
+        approve,
+        timeout_sec=timeout_sec,
+    )
+
 
 class RosEventBridge(Node):
     """Subscribe to Shigure topics and invoke callbacks for events and PCA plot."""
@@ -59,6 +84,7 @@ class RosEventBridge(Node):
         on_pca_payload: Optional[Callable[[dict], None]] = None,
         on_recognition_scores: Optional[Callable[[dict], None]] = None,
         on_entry: Optional[Callable] = None,
+        on_rank_order_merge_proposal: Optional[Callable[[dict], None]] = None,
     ):
         super().__init__('shigure_api_bridge')
         self._on_event = on_event
@@ -66,6 +92,7 @@ class RosEventBridge(Node):
         self._on_pca_payload = on_pca_payload
         self._on_recognition_scores = on_recognition_scores
         self._on_entry = on_entry
+        self._on_rank_order_merge_proposal = on_rank_order_merge_proposal
         self._recognition_last_sent: Dict[str, float] = {}
         # 同じ追跡IDへの再確定では入室通知を繰り返さない。
         self._entry_sent: Dict[str, str] = {}
@@ -73,6 +100,12 @@ class RosEventBridge(Node):
         self._pca_present_published: frozenset = frozenset()
         self._face_models_signature = face_models_signature(FACE_MODELS_DIR)
         self._lock = threading.Lock()
+        self._merge_decision_queue: queue.Queue = queue.Queue()
+        self._merge_decision_client = self.create_client(
+            DecideRankOrderMerge,
+            DECIDE_RANK_ORDER_MERGE_SERVICE,
+        )
+        self.create_timer(0.05, self._process_merge_decision_queue)
         self._pca_worker: Optional[PcaHeavyWorker] = None
         if self._pca_builder is not None and self._on_pca_payload is not None:
             self._pca_worker = PcaHeavyWorker(
@@ -89,6 +122,16 @@ class RosEventBridge(Node):
             self._on_dictionary_update,
             10,
         )
+        if self._on_rank_order_merge_proposal is not None:
+            self.create_subscription(
+                RankOrderMergeProposal,
+                RANK_ORDER_MERGE_PROPOSAL_TOPIC,
+                self._on_rank_order_merge_proposal_msg,
+                10,
+            )
+            self.get_logger().info(
+                f'Rank-order merge proposals on {RANK_ORDER_MERGE_PROPOSAL_TOPIC}'
+            )
         self.create_subscription(
             FaceRecognitionResult,
             FACE_RECOGNITION_TOPIC,
@@ -137,6 +180,73 @@ class RosEventBridge(Node):
             self._on_event(event)
         except Exception as exc:
             self.get_logger().error(f'Failed to emit event: {exc}')
+
+    def _emit_rank_order_merge_proposal(self, payload: dict) -> None:
+        if self._on_rank_order_merge_proposal is None:
+            return
+        try:
+            self._on_rank_order_merge_proposal(payload)
+        except Exception as exc:
+            self.get_logger().error(
+                f'Failed to emit rank_order merge proposal: {exc}'
+            )
+
+    def _on_rank_order_merge_proposal_msg(
+        self,
+        msg: RankOrderMergeProposal,
+    ) -> None:
+        payload = rank_order_merge_proposal_to_dict(msg)
+        self.get_logger().info(
+            'Rank-order merge proposal: '
+            f'{payload["source_user"]} -> {payload["target_user"]} '
+            f'id={payload["request_id"]}'
+        )
+        self._emit_rank_order_merge_proposal(payload)
+
+    def invoke_rank_order_merge_decision(
+        self,
+        request_id: str,
+        approve: bool,
+        *,
+        timeout_sec: float = 30.0,
+    ) -> Tuple[bool, str]:
+        """別スレッドからマージ承認サービスを同期呼び出しする."""
+        event = threading.Event()
+        result: Dict[str, object] = {
+            'success': False,
+            'message': 'timeout',
+        }
+        self._merge_decision_queue.put(
+            (request_id.strip(), bool(approve), event, result)
+        )
+        if not event.wait(timeout_sec):
+            return False, 'timeout waiting for merge decision'
+        return bool(result['success']), str(result['message'])
+
+    def _process_merge_decision_queue(self) -> None:
+        while True:
+            try:
+                request_id, approve, event, result = (
+                    self._merge_decision_queue.get_nowait()
+                )
+            except queue.Empty:
+                break
+            if not self._merge_decision_client.service_is_ready():
+                result['success'] = False
+                result['message'] = 'decide_rank_order_merge service not ready'
+                event.set()
+                continue
+            req = DecideRankOrderMerge.Request()
+            req.request_id = request_id
+            req.approve = approve
+            try:
+                resp = self._merge_decision_client.call(req, timeout_sec=25.0)
+                result['success'] = resp.success
+                result['message'] = resp.message
+            except Exception as exc:
+                result['success'] = False
+                result['message'] = str(exc)
+            event.set()
 
     def _emit_entry(self, entry) -> None:
         if self._on_entry is None:
@@ -361,8 +471,10 @@ def run_ros_bridge(
     on_tracking_debug: Optional[Callable[[dict], None]] = None,
     on_recognition_scores: Optional[Callable[[dict], None]] = None,
     on_entry: Optional[Callable] = None,
+    on_rank_order_merge_proposal: Optional[Callable[[dict], None]] = None,
 ) -> None:
     """イベント用ノードと追跡デバッグ用ノードを別スレッドで spin する."""
+    global _ros_event_bridge
     if not rclpy.ok():
         rclpy.init()
     event_node = RosEventBridge(
@@ -371,7 +483,9 @@ def run_ros_bridge(
         on_pca_payload=on_pca_payload,
         on_recognition_scores=on_recognition_scores,
         on_entry=on_entry,
+        on_rank_order_merge_proposal=on_rank_order_merge_proposal,
     )
+    _ros_event_bridge = event_node
     debug_thread: Optional[threading.Thread] = None
     if on_tracking_debug is not None:
         debug_thread = threading.Thread(
@@ -398,5 +512,7 @@ def run_ros_bridge(
         event_executor.remove_node(event_node)
         event_executor.shutdown()
         event_node.destroy_node()
+        if _ros_event_bridge is event_node:
+            _ros_event_bridge = None
         if rclpy.ok():
             rclpy.shutdown()

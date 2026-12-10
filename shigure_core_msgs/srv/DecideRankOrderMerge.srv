@@ -1,0 +1,6 @@
+# rank-order マージ提案への応答（承認 / 拒否）
+string request_id
+bool approve
+---
+bool success
+string message

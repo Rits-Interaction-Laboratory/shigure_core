@@ -115,6 +115,23 @@ def display_name_from_user_id(user_id: str) -> str:
     return user_id
 
 
+def rank_order_merge_proposal_to_dict(msg) -> Dict[str, Any]:
+    """RankOrderMergeProposal をフロント向け JSON に変換する."""
+    return {
+        'type': 'rank_order_merge_proposal',
+        'request_id': str(msg.request_id),
+        'trigger_user': str(msg.trigger_user),
+        'source_user': str(msg.source_user),
+        'target_user': str(msg.target_user),
+        'source_display_name': display_name_from_user_id(str(msg.source_user)),
+        'target_display_name': display_name_from_user_id(str(msg.target_user)),
+        'timestamp': ros_stamp_to_jst_iso(
+            int(msg.header.stamp.sec),
+            int(msg.header.stamp.nanosec),
+        ),
+    }
+
+
 def entry_from_dictionary_update(
     people_id: str,
     name: str,

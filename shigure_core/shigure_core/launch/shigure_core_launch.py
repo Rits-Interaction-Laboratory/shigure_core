@@ -103,7 +103,12 @@ def _setup_nodes(context):
         # is_debug_mode は表示用。顔特徴/画像のディスク保存は save_registration で制御する。
         make_node('people_recognition', parameters=[
             is_debug,
-            {'save_registration': save_registration},
+            {
+                'save_registration': save_registration,
+                'face_models_backup_repo': face_models_backup_repo,
+                'push_face_models_after_rank_order_merge': save_registration,
+                'rank_order_merge_require_approval': save_registration,
+            },
         ]),
         make_node('contact_detection', parameters=[is_debug]),
     ]
