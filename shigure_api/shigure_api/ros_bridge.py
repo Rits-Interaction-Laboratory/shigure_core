@@ -240,7 +240,7 @@ class RosEventBridge(Node):
             req.request_id = request_id
             req.approve = approve
             try:
-                resp = self._merge_decision_client.call(req, timeout_sec=25.0)
+                resp = self._merge_decision_client.call(req)
                 result['success'] = resp.success
                 result['message'] = resp.message
             except Exception as exc:
