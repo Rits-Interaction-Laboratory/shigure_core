@@ -52,6 +52,11 @@ from shigure_core.util.face_models_dir import (
     sync_all_user_file_prefixes,
 )
 from shigure_core.util.pca_model import build_pca_model
+from shigure_core.util.rank_order_merge_pending_store import (
+    load_pending_proposals,
+    pending_dataclass_to_record,
+    save_pending_proposals,
+)
 
 from sklearn.semi_supervised import LabelPropagation
 from collections import Counter
@@ -274,6 +279,12 @@ class PeopleRecognitionNode(ImagePreviewNode):
         )
         self._background_thread.start()
 
+        self._restore_rank_order_merge_pending_from_disk()
+        self._rank_order_merge_restore_timer = self.create_timer(
+            2.0,
+            self._republish_restored_rank_order_merge_proposals,
+        )
+
     def destroy_node(self) -> bool:
         self._shutdown_background_workers()
         return super().destroy_node()
@@ -421,6 +432,75 @@ class PeopleRecognitionNode(ImagePreviewNode):
             )
         return plans
 
+    def _sync_pending_rank_order_merges_to_disk(self) -> None:
+        """承認待ちキューを face_models/rank_order_merge_pending.json へ保存."""
+        with self._dict_lock:
+            records = [
+                pending_dataclass_to_record(
+                    request_id=p.request_id,
+                    trigger_user=p.trigger_user,
+                    source_user=p.source_user,
+                    target_user=p.target_user,
+                    people_id=p.people_id,
+                )
+                for p in self._pending_rank_order_merges.values()
+            ]
+        try:
+            save_pending_proposals(DIRECTORY, records)
+        except Exception as exc:
+            self.get_logger().error(
+                f'[rank_order] failed to persist pending proposals: {exc}'
+            )
+
+    def _restore_rank_order_merge_pending_from_disk(self) -> None:
+        """再起動後にディスク上の承認待ちをメモリへ復元する."""
+        try:
+            records = load_pending_proposals(DIRECTORY)
+        except Exception as exc:
+            self.get_logger().error(
+                f'[rank_order] failed to load pending proposals: {exc}'
+            )
+            return
+        if not records:
+            return
+        with self._dict_lock:
+            for row in records:
+                rid = row['request_id']
+                if rid in self._pending_rank_order_merges:
+                    continue
+                self._pending_rank_order_merges[rid] = _PendingRankOrderMerge(
+                    request_id=rid,
+                    trigger_user=row['trigger_user'],
+                    source_user=row['source_user'],
+                    target_user=row['target_user'],
+                    people_id=row.get('people_id', ''),
+                )
+        self.get_logger().info(
+            f'[rank_order] restored {len(records)} pending proposal(s) from disk'
+        )
+
+    def _republish_restored_rank_order_merge_proposals(self) -> None:
+        """API 再接続向けに復元済み提案を topic へ再送する（起動後1回）."""
+        if getattr(self, '_rank_order_merge_restore_timer', None) is not None:
+            self._rank_order_merge_restore_timer.cancel()
+            self._rank_order_merge_restore_timer = None
+        with self._dict_lock:
+            pending_list = list(self._pending_rank_order_merges.values())
+        if not pending_list:
+            return
+        stamp = self.get_clock().now().to_msg()
+        for pending in pending_list:
+            msg = RankOrderMergeProposal()
+            msg.header = Header(stamp=stamp)
+            msg.request_id = pending.request_id
+            msg.trigger_user = pending.trigger_user
+            msg.source_user = pending.source_user
+            msg.target_user = pending.target_user
+            self._rank_order_merge_proposal_pub.publish(msg)
+        self.get_logger().info(
+            f'[rank_order] republished {len(pending_list)} pending proposal(s)'
+        )
+
     def _has_pending_rank_order_merge(self, source_user: str) -> bool:
         with self._dict_lock:
             return any(
@@ -454,6 +534,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
             f'[rank_order] merge proposal queued {source_user} -> '
             f'{target_user} request_id={request_id}'
         )
+        self._sync_pending_rank_order_merges_to_disk()
         return True
 
     def _on_rank_order_merge_proposal_msg(
@@ -502,6 +583,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
                     f'{target_user} request_id={request_id}'
                 )
         if proposals:
+            self._sync_pending_rank_order_merges_to_disk()
             self.append_rank_order_merge_memo(
                 trigger_user=trigger_user,
                 plans=plans,
@@ -623,6 +705,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
             response.success = False
             response.message = f'unknown request_id: {request_id}'
             return response
+        self._sync_pending_rank_order_merges_to_disk()
 
         plans = [(pending.source_user, pending.target_user)]
         if request.approve:

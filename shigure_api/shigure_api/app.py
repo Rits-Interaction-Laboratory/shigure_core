@@ -40,6 +40,11 @@ from shigure_api.events import (
 from shigure_api.feature_images import find_face_image_path, load_face_thumbnail
 from shigure_api.pca_plot import PcaPlotHub, PcaPlotStateBuilder, state_to_dict
 from shigure_api.tracking_debug import TrackingDebugHub
+from shigure_core.util.rank_order_merge_pending_store import (
+    clear_pending_proposals,
+    load_pending_proposals,
+    proposal_to_api_payload,
+)
 
 
 class EventHub:
@@ -241,6 +246,12 @@ class RankOrderMergeProposalHub:
     async def _broadcast_loop(self) -> None:
         while True:
             payload = await asyncio.to_thread(self._thread_queue.get)
+            rid = str(payload.get('request_id', '')).strip()
+            if rid:
+                self._pending = [
+                    p for p in self._pending
+                    if str(p.get('request_id', '')).strip() != rid
+                ]
             self._pending.append(payload)
             if len(self._pending) > self._pending_limit:
                 self._pending = self._pending[-self._pending_limit:]
@@ -291,6 +302,23 @@ class RankOrderMergeProposalHub:
         count = len(self._pending)
         self._pending.clear()
         return count
+
+    def seed_from_disk(self, payloads: List[dict]) -> int:
+        """起動時にディスク復元分を hub へ載せる（request_id で上書き）."""
+        added = 0
+        for payload in payloads:
+            rid = str(payload.get('request_id', '')).strip()
+            if not rid:
+                continue
+            self._pending = [
+                p for p in self._pending
+                if str(p.get('request_id', '')).strip() != rid
+            ]
+            self._pending.append(payload)
+            added += 1
+        if len(self._pending) > self._pending_limit:
+            self._pending = self._pending[-self._pending_limit:]
+        return added
 
 
 hub = EventHub()
@@ -383,6 +411,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await hub.start()
     await entry_hub.start()
     await user_names_hub.start()
+    restored = load_pending_proposals(FACE_MODELS_DIR)
+    if restored:
+        rank_order_merge_hub.seed_from_disk(
+            [proposal_to_api_payload(row) for row in restored],
+        )
     await rank_order_merge_hub.start()
     await pca_hub.start()
     await tracking_debug_hub.start()
@@ -565,6 +598,7 @@ def create_app() -> FastAPI:
             if success:
                 rejected.append(request_id)
         cleared = rank_order_merge_hub.clear_all_proposals()
+        clear_pending_proposals(FACE_MODELS_DIR)
         return {
             'ok': True,
             'cleared_hub_entries': cleared,
