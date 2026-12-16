@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import queue
 import threading
 
@@ -680,6 +680,30 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 for p in self._pending_rank_order_merges.values()
             )
 
+    def _has_pending_rank_order_merge_pair(
+        self,
+        source_user: str,
+        target_user: str,
+    ) -> bool:
+        """同一 (source, target) の承認待ちが既にあるか."""
+        with self._dict_lock:
+            return self._pending_merge_pair_exists_locked(
+                self._pending_rank_order_merges,
+                source_user,
+                target_user,
+            )
+
+    @staticmethod
+    def _pending_merge_pair_exists_locked(
+        pending_map: Dict[str, _PendingRankOrderMerge],
+        source_user: str,
+        target_user: str,
+    ) -> bool:
+        return any(
+            p.source_user == source_user and p.target_user == target_user
+            for p in pending_map.values()
+        )
+
     def _remember_rank_order_merge_proposal(
         self,
         msg: RankOrderMergeProposal,
@@ -694,6 +718,16 @@ class PeopleRecognitionNode(ImagePreviewNode):
             return False
         with self._dict_lock:
             if request_id in self._pending_rank_order_merges:
+                return False
+            if self._pending_merge_pair_exists_locked(
+                self._pending_rank_order_merges,
+                source_user,
+                target_user,
+            ):
+                self.get_logger().info(
+                    f'[rank_order] ignore duplicate merge proposal '
+                    f'{source_user} -> {target_user} request_id={request_id}'
+                )
                 return False
             self._pending_rank_order_merges[request_id] = _PendingRankOrderMerge(
                 request_id=request_id,
@@ -725,10 +759,25 @@ class PeopleRecognitionNode(ImagePreviewNode):
         """マージ計画をフロントへ提案し、承認待ちキューへ載せる."""
         proposals: list = []
         stamp = self.get_clock().now().to_msg()
+        seen_pairs: Set[Tuple[str, str]] = set()
         with self._dict_lock:
             for source_user, target_user in plans:
                 if source_user == target_user:
                     continue
+                pair = (source_user, target_user)
+                if pair in seen_pairs:
+                    continue
+                if self._pending_merge_pair_exists_locked(
+                    self._pending_rank_order_merges,
+                    source_user,
+                    target_user,
+                ):
+                    self.get_logger().info(
+                        f'[rank_order] skip duplicate merge proposal '
+                        f'{source_user} -> {target_user} (already pending)'
+                    )
+                    continue
+                seen_pairs.add(pair)
                 request_id = str(uuid.uuid4())
                 pending = _PendingRankOrderMerge(
                     request_id=request_id,
@@ -756,9 +805,12 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 )
         if proposals:
             self._sync_pending_rank_order_merges_to_disk()
+            offered_plans = [
+                (p['source_user'], p['target_user']) for p in proposals
+            ]
             self.append_rank_order_merge_memo(
                 trigger_user=trigger_user,
-                plans=plans,
+                plans=offered_plans,
                 executed_merges=[],
                 decision='awaiting_approval',
                 proposals=proposals,
