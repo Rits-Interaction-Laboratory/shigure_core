@@ -142,6 +142,14 @@ class _RankOrderMergeFinalizeJob:
     rebuild_pca_only: bool = False
 
 
+@dataclass
+class _RankOrderMergeApprovalJob:
+    """承認サービス応答後にディスクマージ・確定処理を行う."""
+
+    pending: _PendingRankOrderMerge
+    approve: bool
+
+
 class PeopleRecognitionNode(ImagePreviewNode):
 
     def __init__(self):
@@ -205,6 +213,9 @@ class PeopleRecognitionNode(ImagePreviewNode):
 
         # 基底クラスの _on_set_parameters は上書きせず、専用コールバックを追加登録する。
         self.add_on_set_parameters_callback(self._on_set_parameters_people_recognition)
+        self.get_logger().info(
+            f'ROS_DOMAIN_ID={os.environ.get("ROS_DOMAIN_ID", "(unset)")}'
+        )
         self.get_logger().info('SaveRegistration : ' + str(self.save_registration))
         self.get_logger().info('MinDetScore : ' + str(self.min_det_score))
         self.get_logger().info(
@@ -271,6 +282,9 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self._merge_finalize_queue: queue.Queue[
             Optional[_RankOrderMergeFinalizeJob]
         ] = queue.Queue()
+        self._merge_approval_queue: queue.Queue[
+            Optional[_RankOrderMergeApprovalJob]
+        ] = queue.Queue()
         self._background_stop = threading.Event()
         self._background_thread = threading.Thread(
             target=self._background_worker_loop,
@@ -295,6 +309,7 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self._background_stop.set()
         self._save_queue.put(None)
         self._merge_finalize_queue.put(None)
+        self._merge_approval_queue.put(None)
         try:
             self._renew_queue.put_nowait(None)
         except queue.Full:
@@ -323,12 +338,145 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self,
         job: _RankOrderMergeFinalizeJob,
     ) -> None:
+        self._log_rank_order_merge_step(
+            'finalize_job_enqueued',
+            request_id=job.request_id,
+            decision=job.decision,
+            executed=len(job.executed_merges),
+            rebuild_pca_only=job.rebuild_pca_only,
+        )
         self._merge_finalize_queue.put(job)
+
+    def _enqueue_rank_order_merge_approval(
+        self,
+        job: _RankOrderMergeApprovalJob,
+    ) -> None:
+        pending = job.pending
+        self._log_rank_order_merge_step(
+            'approval_job_enqueued',
+            request_id=pending.request_id,
+            approve=job.approve,
+            pair=f'{pending.source_user}->{pending.target_user}',
+        )
+        self._merge_approval_queue.put(job)
+
+    def _log_rank_order_merge_step(
+        self,
+        step: str,
+        *,
+        request_id: Optional[str] = None,
+        **fields: object,
+    ) -> None:
+        """マージパイプラインの段階ログ（どこで止まったか切り分け用）。"""
+        parts = [f'[rank_order] merge step {step}']
+        if request_id:
+            parts.append(f'request_id={request_id}')
+        for key, value in fields.items():
+            parts.append(f'{key}={value}')
+        self.get_logger().info(' '.join(parts))
+
+    def _run_rank_order_merge_approval_job(
+        self,
+        job: _RankOrderMergeApprovalJob,
+    ) -> None:
+        """ディスクマージと finalize をサービス応答後に実行する."""
+        pending = job.pending
+        request_id = pending.request_id
+        plans = [(pending.source_user, pending.target_user)]
+        action = 'approve' if job.approve else 'reject'
+        self.get_logger().info(
+            f'[rank_order] merge decision background {action} starting '
+            f'{pending.source_user} -> {pending.target_user} '
+            f'request_id={request_id}'
+        )
+        try:
+            if job.approve:
+                self._log_rank_order_merge_step(
+                    'disk_merge_call',
+                    request_id=request_id,
+                    source=pending.source_user,
+                    target=pending.target_user,
+                )
+                row = self._merge_single_user_on_disk(
+                    pending.source_user,
+                    pending.target_user,
+                    request_id=request_id,
+                )
+                self._log_rank_order_merge_step(
+                    'disk_merge_returned',
+                    request_id=request_id,
+                    had_changes=row is not None,
+                )
+                if row is None:
+                    self._log_rank_order_merge_step(
+                        'canonicalize_no_merge',
+                        request_id=request_id,
+                        user=pending.source_user,
+                    )
+                    self._canonicalize_pending_user_on_disk(
+                        pending.source_user,
+                        pending.people_id,
+                    )
+                    self._enqueue_rank_order_merge_finalize(
+                        _RankOrderMergeFinalizeJob(
+                            trigger_user=pending.trigger_user,
+                            plans=plans,
+                            executed_merges=[],
+                            decision='approved_no_changes',
+                            request_id=request_id,
+                            rebuild_pca_only=True,
+                        ),
+                    )
+                    return
+                self._enqueue_rank_order_merge_finalize(
+                    _RankOrderMergeFinalizeJob(
+                        trigger_user=pending.trigger_user,
+                        plans=plans,
+                        executed_merges=[row],
+                        decision='executed_approved',
+                        request_id=request_id,
+                    ),
+                )
+                return
+
+            self._log_rank_order_merge_step(
+                'reject_canonicalize',
+                request_id=request_id,
+                user=pending.source_user,
+            )
+            self._canonicalize_pending_user_on_disk(
+                pending.source_user,
+                pending.people_id,
+            )
+            self._enqueue_rank_order_merge_finalize(
+                _RankOrderMergeFinalizeJob(
+                    trigger_user=pending.trigger_user,
+                    plans=plans,
+                    executed_merges=[],
+                    decision='rejected',
+                    request_id=request_id,
+                    rebuild_pca_only=True,
+                ),
+            )
+            self.get_logger().info(
+                f'[rank_order] merge rejected {pending.source_user} -> '
+                f'{pending.target_user} request_id={request_id}'
+            )
+        except Exception as exc:
+            self.get_logger().error(
+                f'[rank_order] background approval job failed: {exc}'
+            )
 
     def _run_rank_order_merge_finalize_job(
         self,
         job: _RankOrderMergeFinalizeJob,
     ) -> None:
+        request_id = job.request_id
+        self._log_rank_order_merge_step(
+            'finalize_job_start',
+            request_id=request_id,
+            decision=job.decision,
+        )
         try:
             if job.executed_merges:
                 self._finalize_rank_order_merge(
@@ -341,7 +489,22 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 )
             else:
                 if job.rebuild_pca_only:
-                    self.rebuild_pca_model_on_disk()
+                    self._log_rank_order_merge_step(
+                        'pca_rebuild_start',
+                        request_id=request_id,
+                        reason=job.decision,
+                    )
+                    self.rebuild_pca_model_on_disk(
+                        merge_request_id=request_id,
+                    )
+                    self._log_rank_order_merge_step(
+                        'pca_rebuild_done',
+                        request_id=request_id,
+                    )
+                self._log_rank_order_merge_step(
+                    'memo_append_start',
+                    request_id=request_id,
+                )
                 self.append_rank_order_merge_memo(
                     trigger_user=job.trigger_user,
                     plans=job.plans,
@@ -350,6 +513,15 @@ class PeopleRecognitionNode(ImagePreviewNode):
                     request_id=job.request_id,
                     proposals=job.proposals,
                 )
+                self._log_rank_order_merge_step(
+                    'memo_append_done',
+                    request_id=request_id,
+                )
+            self._log_rank_order_merge_step(
+                'finalize_job_done',
+                request_id=request_id,
+                decision=job.decision,
+            )
         except Exception as exc:
             self.get_logger().error(
                 f'[rank_order] background finalize failed: {exc}'
@@ -596,16 +768,29 @@ class PeopleRecognitionNode(ImagePreviewNode):
         self,
         source_user: str,
         target_user: str,
+        *,
+        request_id: Optional[str] = None,
     ) -> Optional[dict]:
         """1組の (source, target) をディスク上でマージする."""
         if source_user == target_user:
             return None
+
+        def _disk_step(step: str, **fields: object) -> None:
+            self._log_rank_order_merge_step(
+                step,
+                request_id=request_id,
+                source=source_user,
+                target=target_user,
+                **fields,
+            )
+
         try:
             moved, discarded, archive_dir = merge_user_on_disk(
                 Path(DIRECTORY),
                 source_user,
                 target_user,
                 max_frontal=MAX_FEATURES_PER_USER,
+                log_step=_disk_step,
             )
         except Exception as exc:
             self.get_logger().error(
@@ -644,20 +829,47 @@ class PeopleRecognitionNode(ImagePreviewNode):
     ) -> None:
         """マージ後の辞書再読込・メモ."""
         if executed_merges:
+            self._log_rank_order_merge_step(
+                'memory_evict_sources',
+                request_id=request_id,
+                sources=[s for s, _ in plans],
+            )
             with self._dict_lock:
                 for source_user, _ in plans:
                     self.dictionary.pop(source_user, None)
                     self.profile_dictionary.pop(source_user, None)
                     self._disk_backed_users.discard(source_user)
-                self.reload_dictionary_from_disk(force=True)
-                self.rebuild_saved_hashes()
-                self._face_models_signature = face_models_signature(DIRECTORY)
+            # reload は内部で _dict_lock を取るため、ここで lock を保持しない（再入デッドロック防止）。
+            self._log_rank_order_merge_step(
+                'dict_reload_start',
+                request_id=request_id,
+            )
+            self.reload_dictionary_from_disk(force=True)
+            self._log_rank_order_merge_step(
+                'dict_reload_done',
+                request_id=request_id,
+            )
+            with self._dict_lock:
                 self._rank_order_graph = None
-            self.rebuild_pca_model_on_disk()
+            self._log_rank_order_merge_step(
+                'pca_rebuild_start',
+                request_id=request_id,
+                reason=decision,
+            )
+            self.rebuild_pca_model_on_disk(merge_request_id=request_id)
+            self._log_rank_order_merge_step(
+                'pca_rebuild_done',
+                request_id=request_id,
+            )
             self.get_logger().info(
                 f'[rank_order] dictionary reloaded after merge '
                 f'(trigger={trigger_user})'
             )
+        self._log_rank_order_merge_step(
+            'memo_append_start',
+            request_id=request_id,
+            decision=decision,
+        )
         self.append_rank_order_merge_memo(
             trigger_user=trigger_user,
             plans=plans,
@@ -665,6 +877,10 @@ class PeopleRecognitionNode(ImagePreviewNode):
             decision=decision,
             request_id=request_id,
             proposals=proposals,
+        )
+        self._log_rank_order_merge_step(
+            'memo_append_done',
+            request_id=request_id,
         )
 
     def _execute_rank_order_merge_plans(
@@ -695,75 +911,47 @@ class PeopleRecognitionNode(ImagePreviewNode):
     ) -> DecideRankOrderMerge.Response:
         """フロント承認 / 拒否を受け取りマージする."""
         request_id = (request.request_id or '').strip()
+        approve = bool(request.approve)
         if not request_id:
+            self.get_logger().warn(
+                '[rank_order] merge decision rejected: request_id is required'
+            )
             response.success = False
             response.message = 'request_id is required'
             return response
         with self._dict_lock:
             pending = self._pending_rank_order_merges.pop(request_id, None)
         if pending is None:
+            self.get_logger().warn(
+                f'[rank_order] merge decision failed: unknown request_id='
+                f'{request_id} approve={approve}'
+            )
             response.success = False
             response.message = f'unknown request_id: {request_id}'
             return response
-        self._sync_pending_rank_order_merges_to_disk()
-
-        plans = [(pending.source_user, pending.target_user)]
-        if request.approve:
-            row = self._merge_single_user_on_disk(
-                pending.source_user,
-                pending.target_user,
-            )
-            if row is None:
-                response.success = False
-                response.message = 'disk merge produced no changes'
-                self._canonicalize_pending_user_on_disk(
-                    pending.source_user,
-                    pending.people_id,
-                )
-                self._enqueue_rank_order_merge_finalize(
-                    _RankOrderMergeFinalizeJob(
-                        trigger_user=pending.trigger_user,
-                        plans=plans,
-                        executed_merges=[],
-                        decision='approved_no_changes',
-                        request_id=request_id,
-                        rebuild_pca_only=True,
-                    ),
-                )
-                return response
-            self._enqueue_rank_order_merge_finalize(
-                _RankOrderMergeFinalizeJob(
-                    trigger_user=pending.trigger_user,
-                    plans=plans,
-                    executed_merges=[row],
-                    decision='executed_approved',
-                    request_id=request_id,
-                ),
-            )
-            response.success = True
-            response.message = 'merged'
-            return response
-
-        self._canonicalize_pending_user_on_disk(
-            pending.source_user,
-            pending.people_id,
+        action = 'approve' if approve else 'reject'
+        self.get_logger().info(
+            f'[rank_order] merge decision received {action} '
+            f'{pending.source_user} -> {pending.target_user} '
+            f'request_id={request_id} (queued background)'
         )
-        self._enqueue_rank_order_merge_finalize(
-            _RankOrderMergeFinalizeJob(
-                trigger_user=pending.trigger_user,
-                plans=plans,
-                executed_merges=[],
-                decision='rejected',
-                request_id=request_id,
-                rebuild_pca_only=True,
+        self._log_rank_order_merge_step(
+            'sync_pending_json_start',
+            request_id=request_id,
+        )
+        self._sync_pending_rank_order_merges_to_disk()
+        self._log_rank_order_merge_step(
+            'sync_pending_json_done',
+            request_id=request_id,
+        )
+        self._enqueue_rank_order_merge_approval(
+            _RankOrderMergeApprovalJob(
+                pending=pending,
+                approve=approve,
             ),
         )
-        self.get_logger().info(
-            f'[rank_order] merge rejected {pending.source_user} -> '
-            f'{pending.target_user} request_id={request_id}'
-        )
         response.success = True
-        response.message = 'rejected'
+        response.message = 'merged' if approve else 'rejected'
         return response
 
     def _background_worker_loop(self) -> None:
@@ -780,12 +968,37 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 handled = True
 
             try:
+                approval_job = self._merge_approval_queue.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                if approval_job is None:
+                    break
+                pending = approval_job.pending
+                self._log_rank_order_merge_step(
+                    'approval_job_dequeued',
+                    request_id=pending.request_id,
+                    approve=approval_job.approve,
+                )
+                self._run_rank_order_merge_approval_job(approval_job)
+                self._log_rank_order_merge_step(
+                    'approval_job_finished',
+                    request_id=pending.request_id,
+                )
+                handled = True
+
+            try:
                 finalize_job = self._merge_finalize_queue.get_nowait()
             except queue.Empty:
                 pass
             else:
                 if finalize_job is None:
                     break
+                self._log_rank_order_merge_step(
+                    'finalize_job_dequeued',
+                    request_id=finalize_job.request_id,
+                    decision=finalize_job.decision,
+                )
                 self._run_rank_order_merge_finalize_job(finalize_job)
                 handled = True
 
@@ -917,11 +1130,32 @@ class PeopleRecognitionNode(ImagePreviewNode):
                 )
         return SetParametersResult(successful=True)
 
-    def rebuild_pca_model_on_disk(self) -> None:
+    def rebuild_pca_model_on_disk(
+        self,
+        *,
+        merge_request_id: Optional[str] = None,
+    ) -> None:
         """Rebuild pca_model.pkl from face_models (after new user saved to disk)."""
         if not self.save_registration:
+            if merge_request_id:
+                self._log_rank_order_merge_step(
+                    'pca_rebuild_skipped',
+                    request_id=merge_request_id,
+                    reason='save_registration=false',
+                )
             return
+        if merge_request_id:
+            self._log_rank_order_merge_step(
+                'pca_build_running',
+                request_id=merge_request_id,
+            )
         result = build_pca_model(Path(DIRECTORY), Path(DIRECTORY) / 'pca_model.pkl')
+        if merge_request_id:
+            self._log_rank_order_merge_step(
+                'pca_build_finished',
+                request_id=merge_request_id,
+                success=result.success,
+            )
         if result.success:
             self.get_logger().info(f'[PCA] {result.message}')
         else:

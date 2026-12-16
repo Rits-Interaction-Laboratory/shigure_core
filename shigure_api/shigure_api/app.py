@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import queue
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -45,6 +46,8 @@ from shigure_core.util.rank_order_merge_pending_store import (
     load_pending_proposals,
     proposal_to_api_payload,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class EventHub:
@@ -615,13 +618,32 @@ def create_app() -> FastAPI:
         _verify_api_key(x_api_key)
         from shigure_api.ros_bridge import request_rank_order_merge_decision
 
+        action = 'approve' if body.approve else 'reject'
+        logger.info(
+            '[rank_order] POST /api/rank_order_merge/decision %s request_id=%s',
+            action,
+            body.request_id,
+        )
         success, message = request_rank_order_merge_decision(
             body.request_id,
             body.approve,
         )
         if not success:
+            logger.warning(
+                '[rank_order] POST /api/rank_order_merge/decision failed: %s '
+                'request_id=%s',
+                message,
+                body.request_id,
+            )
             raise HTTPException(status_code=409, detail=message)
         rank_order_merge_hub.remove_proposal(body.request_id)
+        logger.info(
+            '[rank_order] POST /api/rank_order_merge/decision ok %s request_id=%s '
+            'message=%r',
+            action,
+            body.request_id,
+            message,
+        )
         return {
             'ok': True,
             'request_id': body.request_id,

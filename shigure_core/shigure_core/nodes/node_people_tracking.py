@@ -43,6 +43,9 @@ class PeopleTrackingNode(ImagePreviewNode):
 
     def __init__(self):
         super().__init__('people_tracking_node')
+        self.get_logger().info(
+            f'ROS_DOMAIN_ID={os.environ.get("ROS_DOMAIN_ID", "(unset)")}'
+        )
 
         # QoS Settings
         shigure_qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT)

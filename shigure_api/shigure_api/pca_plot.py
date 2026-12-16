@@ -15,6 +15,13 @@ from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 from pydantic import BaseModel
 
 from shigure_api.config import PRESENCE_TIMEOUT_SEC
+from shigure_core.util.face_models_dir import (
+    ConfirmationKind,
+    NewUserSkeletonPhaseTracker,
+    RegistrationPhase,
+    auto_numbered_slot_from_user_id,
+    numbered_slots_from_face_models_dir,
+)
 from shigure_api.feature_images import feature_num_from_stem
 
 Point2D = Tuple[float, float]
@@ -40,6 +47,10 @@ class PcaPlotState(BaseModel):
     labeled_new: Dict[str, List[PcaPlotPoint]]
     unlabeled: List[PcaPlotPoint]
     trajectories_pre_confirm: List[PreConfirmTrajectory]
+    # 連番 user_id のみ。初回骨格確定セッション vs 別骨格での再確定。
+    registration_phases: Dict[str, RegistrationPhase] = {}
+    # 在室中ユーザーの確定種別（連番: new/existing、名前付き: named_existing）。
+    confirmation_kinds: Dict[str, ConfirmationKind] = {}
 
 
 class PcaUnlabeledUpdate(BaseModel):
@@ -61,6 +72,8 @@ class PcaSegmentClosed(BaseModel):
     people_id: str
     user_id: str
     promoted_feature_nums: List[int]
+    registration_phase: Optional[RegistrationPhase] = None
+    confirmation_kind: Optional[ConfirmationKind] = None
 
 
 def _now_iso() -> str:
@@ -186,6 +199,11 @@ class PcaPlotStateBuilder:
         self._feature_map: Dict[int, Point2D] = {}
         self._raw_features: Dict[int, List[float]] = {}
         self._confirmed_people: Dict[str, str] = {}
+        self._registration_phase_tracker = NewUserSkeletonPhaseTracker(
+            numbered_slots_on_disk=numbered_slots_from_face_models_dir(
+                face_models_dir
+            ),
+        )
         self._promoted_feature_nums: Set[int] = set()
         self._latest_history = None
         self._known_user_count = sum(
@@ -220,6 +238,12 @@ class PcaPlotStateBuilder:
 
         with self._lock:
             self._known_user_count = user_count
+            if registered_user_id:
+                slot = auto_numbered_slot_from_user_id(registered_user_id)
+                if slot is not None:
+                    self._registration_phase_tracker.note_numbered_slot_on_disk(
+                        slot
+                    )
             self._transformer.reload(self._pca_path)
             self._dictionary = load_dictionary_points(face_models_dir, self._transformer)
 
@@ -438,6 +462,10 @@ class PcaPlotStateBuilder:
     def on_dictionary_update(self, people_id: str, name: str) -> Optional[PcaSegmentClosed]:
         if not name or name == 'none':
             return None
+        ctx = self._registration_phase_tracker.record_confirmation(
+            people_id,
+            name,
+        )
         with self._lock:
             self._confirmed_people[people_id] = name
             # 確定直後から在室扱い（骨格追跡が来るまでの空白を埋める）。
@@ -458,12 +486,37 @@ class PcaPlotStateBuilder:
                             continue
                         candidate_fns.update(int(fn) for fn in face.features_num)
             promoted = self._promote_fns_locked(name, candidate_fns)
+        reg_phase = ctx.registration_phase if ctx is not None else None
+        conf_kind = ctx.confirmation_kind if ctx is not None else None
         return PcaSegmentClosed(
             timestamp=_now_iso(),
             people_id=people_id,
             user_id=name,
             promoted_feature_nums=promoted,
+            registration_phase=reg_phase,
+            confirmation_kind=conf_kind,
         )
+
+    def _confirmation_meta_for_present_locked(
+        self,
+        present_people: Set[str],
+    ) -> Tuple[Dict[str, RegistrationPhase], Dict[str, ConfirmationKind]]:
+        """在室骨格に紐づくユーザーの registration_phase / confirmation_kind."""
+        phases: Dict[str, RegistrationPhase] = {}
+        kinds: Dict[str, ConfirmationKind] = {}
+        for pid in present_people:
+            user_id = self._confirmed_people.get(pid)
+            if not user_id:
+                continue
+            phase = self._registration_phase_tracker.phase_for(pid, user_id)
+            if phase is not None:
+                phases[user_id] = phase
+            kind = self._registration_phase_tracker.confirmation_kind_for(
+                user_id
+            )
+            if kind is not None:
+                kinds[user_id] = kind
+        return phases, kinds
 
     def build_unlabeled_update(self) -> PcaUnlabeledUpdate:
         with self._lock:
@@ -544,6 +597,9 @@ class PcaPlotStateBuilder:
                 f'present_people={sorted(self._present_people_last_seen.keys())}',
                 flush=True,
             )
+            registration_phases, confirmation_kinds = (
+                self._confirmation_meta_for_present_locked(present_people)
+            )
             return PcaPlotState(
                 timestamp=_now_iso(),
                 sequence=self._sequence,
@@ -551,6 +607,8 @@ class PcaPlotStateBuilder:
                 labeled_new=labeled_new,
                 unlabeled=unlabeled,
                 trajectories_pre_confirm=trajectories,
+                registration_phases=registration_phases,
+                confirmation_kinds=confirmation_kinds,
             )
 
     def _build_trajectories_pre_confirm(self) -> List[PreConfirmTrajectory]:

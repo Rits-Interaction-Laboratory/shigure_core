@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -176,7 +177,8 @@ class RosEventBridge(Node):
             )
 
         self.get_logger().info(
-            f'Listening on {DICTIONARY_UPDATE_TOPIC} and {FACE_RECOGNITION_TOPIC}'
+            f'ROS_DOMAIN_ID={os.environ.get("ROS_DOMAIN_ID", "(unset)")} '
+            f'listening on {DICTIONARY_UPDATE_TOPIC} and {FACE_RECOGNITION_TOPIC}'
         )
 
     def _emit(self, event) -> None:
@@ -220,12 +222,27 @@ class RosEventBridge(Node):
             'success': False,
             'message': 'timeout',
         }
+        rid = request_id.strip()
+        self.get_logger().info(
+            f'[rank_order] API merge decision enqueue approve={approve} '
+            f'request_id={rid}'
+        )
         self._merge_decision_queue.put(
-            (request_id.strip(), bool(approve), event, result)
+            (rid, bool(approve), event, result)
         )
         if not event.wait(timeout_sec):
+            self.get_logger().warn(
+                f'[rank_order] API merge decision timeout after {timeout_sec}s '
+                f'approve={approve} request_id={rid}'
+            )
             return False, 'timeout waiting for merge decision'
-        return bool(result['success']), str(result['message'])
+        success = bool(result['success'])
+        message = str(result['message'])
+        self.get_logger().info(
+            f'[rank_order] API merge decision finished success={success} '
+            f'message={message!r} request_id={rid}'
+        )
+        return success, message
 
     def _finish_merge_decision_inflight(self) -> None:
         inflight = self._merge_decision_inflight
@@ -258,11 +275,19 @@ class RosEventBridge(Node):
             if not self._merge_decision_client.service_is_ready():
                 result['success'] = False
                 result['message'] = 'decide_rank_order_merge service not ready'
+                self.get_logger().warn(
+                    f'[rank_order] decide_rank_order_merge service not ready '
+                    f'request_id={request_id} approve={approve}'
+                )
                 event.set()
                 continue
             req = DecideRankOrderMerge.Request()
             req.request_id = request_id
             req.approve = approve
+            self.get_logger().info(
+                f'[rank_order] calling decide_rank_order_merge '
+                f'approve={approve} request_id={request_id}'
+            )
             try:
                 future = self._merge_decision_client.call_async(req)
             except Exception as exc:

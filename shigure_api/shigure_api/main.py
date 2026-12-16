@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import threading
 from pathlib import Path
 
@@ -108,7 +109,9 @@ def main() -> None:
     )
     ros_thread.start()
 
+    ros_domain = os.environ.get('ROS_DOMAIN_ID', '(unset → DDS default 0)')
     print(
+        f'ROS_DOMAIN_ID={ros_domain}  '
         f'Shigure API: http://{args.host}:{args.port}  '
         f'iPhone ingress POST: http://{args.host}:{args.port}/api/iphone/frame  '
         f'iPhone ingress WS: ws://{args.host}:{args.port}/ws/iphone/frame  '  # noqa: E501

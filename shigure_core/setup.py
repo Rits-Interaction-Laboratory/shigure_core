@@ -48,6 +48,7 @@ setup(
             'rebuild_pca_model = shigure_core.util.pca_model:main',
             'rebuild_adaface_embeddings = shigure_core.util.rebuild_adaface_embeddings:main',
             'push_face_models = shigure_core.util.push_face_models:main',
+            'migrate_face_models_user_ids = shigure_core.util.face_models_dir:main',
         ],
     },
 )

@@ -13,7 +13,7 @@ import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 import faiss
 import numpy as np
@@ -414,30 +414,47 @@ def merge_user_on_disk(
     target_user: str,
     *,
     max_frontal: int = 100,
+    log_step: Optional[Callable[..., None]] = None,
 ) -> Tuple[int, int, str]:
     """Source を target へマージし、溢れ分はアーカイブして source フォルダを削除する.
 
     溢れ・削除となる正面 .npy/.jpg は ``face_models/merge_discarded/`` 以下へ退避する。
 
+    :param log_step: 段階ログ用。``log_step(step_name, **fields)`` をマージ途中で呼ぶ。
     :return: (移動した正面枚数, アーカイブした正面枚数, アーカイブディレクトリのパス)
     """
+    def _step(name: str, **fields: object) -> None:
+        if log_step is not None:
+            log_step(name, **fields)
+
     base = Path(face_models_dir)
     source_dir = base / source_user
     target_dir = base / target_user
+    _step('disk_enter')
     if not source_dir.is_dir():
+        _step('disk_skip', reason='source_missing')
         return 0, 0, ''
     target_dir.mkdir(parents=True, exist_ok=True)
     archive_dir = _make_merge_discard_archive_dir(
         base, source_user, target_user
     )
+    _step('disk_archive_ready', archive=str(archive_dir))
 
     current = len(list(target_dir.glob('*.npy')))
     remaining = max(0, max_frontal - current)
+    frontal_paths = _sorted_frontal_npys(source_dir)
+    _step(
+        'disk_frontal_plan',
+        target_frontal_count=current,
+        remaining_slots=remaining,
+        source_frontal_count=len(frontal_paths),
+    )
 
     next_idx = _max_frontal_index(target_dir, target_user) + 1
     moved = 0
     if remaining > 0:
-        for src_npy in _sorted_frontal_npys(source_dir):
+        _step('disk_frontal_move_start')
+        for src_npy in frontal_paths:
             if moved >= remaining:
                 break
             src_jpg = src_npy.with_suffix('.jpg')
@@ -453,11 +470,19 @@ def merge_user_on_disk(
                     os.replace(src_jpg, dest_jpg)
             next_idx += 1
             moved += 1
+        _step('disk_frontal_move_done', moved=moved)
 
+    _step('disk_profile_merge_start')
     _merge_profile_subdir(
         source_dir, target_dir, source_user, target_user, archive_dir
     )
+    _step('disk_profile_merge_done')
+
+    _step('disk_discard_remainder_start')
     discarded = _discard_remaining_frontal(source_dir, archive_dir)
+    _step('disk_discard_remainder_done', discarded=discarded)
+
+    _step('disk_manifest_write')
     _write_merge_discard_manifest(
         archive_dir,
         source_user=source_user,
@@ -465,7 +490,9 @@ def merge_user_on_disk(
         moved_frontal=moved,
         discarded_frontal=discarded,
     )
+    _step('disk_source_tree_remove')
     _remove_source_user_tree(source_dir)
+    _step('disk_exit', moved=moved, discarded=discarded)
     return moved, discarded, str(archive_dir)
 
 

@@ -1,4 +1,4 @@
-"""Build pca_model.pkl from face_models/*.npy (frontal + profile)."""
+"""Build pca_model.pkl from face_models/*.npy (default: frontal only)."""
 
 from __future__ import annotations
 
@@ -27,8 +27,15 @@ def count_user_dirs(face_models_dir: Path) -> int:
     return sum(1 for p in face_models_dir.glob('user_*') if p.is_dir())
 
 
-def iter_embedding_paths(face_models_dir: Path) -> Iterator[Path]:
-    """Yield frontal and profile .npy paths under user_* directories."""
+def iter_embedding_paths(
+    face_models_dir: Path,
+    *,
+    include_profile: bool = False,
+) -> Iterator[Path]:
+    """Yield .npy paths under user_* directories.
+
+    既定は正面（user_dir 直下）のみ。include_profile=True で profile/ も含める。
+    """
     if not face_models_dir.is_dir():
         return
     for user_dir in sorted(face_models_dir.glob('user_*')):
@@ -36,6 +43,8 @@ def iter_embedding_paths(face_models_dir: Path) -> Iterator[Path]:
             continue
         for npy_path in sorted(user_dir.glob('*.npy')):
             yield npy_path
+        if not include_profile:
+            continue
         profile_dir = user_dir / 'profile'
         if profile_dir.is_dir():
             for npy_path in sorted(profile_dir.glob('*.npy')):
@@ -48,10 +57,16 @@ def user_id_for_npy(npy_path: Path) -> str:
     return npy_path.parent.name
 
 
-def load_embeddings_matrix(face_models_dir: Path) -> tuple[np.ndarray, int]:
+def load_embeddings_matrix(
+    face_models_dir: Path,
+    *,
+    include_profile: bool = False,
+) -> tuple[np.ndarray, int]:
     vectors: list[np.ndarray] = []
     user_ids: set[str] = set()
-    for npy_path in iter_embedding_paths(face_models_dir):
+    for npy_path in iter_embedding_paths(
+        face_models_dir, include_profile=include_profile
+    ):
         user_ids.add(user_id_for_npy(npy_path))
         raw = np.squeeze(np.load(npy_path)).astype(np.float32).reshape(-1)
         if raw.size == 0:
@@ -77,14 +92,20 @@ def build_pca_model(
     output_path: Optional[Path] = None,
     *,
     n_components: int = 2,
+    include_profile: bool = False,
 ) -> PcaBuildResult:
-    """Fit sklearn PCA on all embeddings and write pca_model.pkl."""
+    """Fit sklearn PCA on embeddings and write pca_model.pkl.
+
+    既定は正面特徴のみ。横顔も含める場合は include_profile=True。
+    """
     from sklearn.decomposition import PCA
 
     face_models_dir = Path(face_models_dir)
     out = Path(output_path) if output_path is not None else default_pca_model_path(face_models_dir)
 
-    matrix, num_users = load_embeddings_matrix(face_models_dir)
+    matrix, num_users = load_embeddings_matrix(
+        face_models_dir, include_profile=include_profile
+    )
     if matrix.shape[0] < n_components:
         return PcaBuildResult(
             success=False,
@@ -101,12 +122,16 @@ def build_pca_model(
     with open(out, 'wb') as f:
         pickle.dump(pca, f)
 
+    scope = 'frontal+profile' if include_profile else 'frontal'
     return PcaBuildResult(
         success=True,
         output_path=out,
         num_samples=int(matrix.shape[0]),
         num_users=num_users,
-        message=f'wrote {out} ({matrix.shape[0]} samples, {num_users} users, dim={matrix.shape[1]})',
+        message=(
+            f'wrote {out} ({matrix.shape[0]} samples, {num_users} users, '
+            f'dim={matrix.shape[1]}, {scope})'
+        ),
     )
 
 
@@ -122,8 +147,17 @@ def main() -> None:
         default=default_face_models_dir,
     )
     parser.add_argument('--output', type=Path, default=None)
+    parser.add_argument(
+        '--include-profile',
+        action='store_true',
+        help='横顔(profile/)の特徴も含めて学習する（既定は正面のみ）',
+    )
     args = parser.parse_args()
-    result = build_pca_model(args.face_models_dir, args.output)
+    result = build_pca_model(
+        args.face_models_dir,
+        args.output,
+        include_profile=args.include_profile,
+    )
     print(result.message)
     if not result.success:
         raise SystemExit(1)
