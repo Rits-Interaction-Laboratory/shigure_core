@@ -13,6 +13,9 @@ from shigure_core.util.face_models_dir import (
     is_auto_numbered_user_id,
     is_pending_new_user_id,
 )
+from shigure_core.util.rank_order_merge_pending_store import (
+    current_ros_domain_id,
+)
 
 # 入室時刻は日本時間（秒精度、+09:00）で返す。
 JST = timezone(timedelta(hours=9))
@@ -142,6 +145,8 @@ def rank_order_merge_proposal_to_dict(msg) -> Dict[str, Any]:
             int(msg.header.stamp.sec),
             int(msg.header.stamp.nanosec),
         ),
+        # 同一提案が複数ドメインの API から届くため、配信元ドメインを載せる。
+        'ros_domain_id': current_ros_domain_id(),
     }
 
 

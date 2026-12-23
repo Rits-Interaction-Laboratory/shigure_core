@@ -13,6 +13,15 @@ JST = timezone(timedelta(hours=9))
 PENDING_MERGE_FILENAME = 'rank_order_merge_pending.json'
 
 
+def current_ros_domain_id() -> int:
+    """実行中プロセスの ROS_DOMAIN_ID を返す。未設定・不正値は ROS 2 既定の 0."""
+    raw = os.environ.get('ROS_DOMAIN_ID', '0')
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def pending_merge_store_path(face_models_dir: Path | str) -> Path:
     return Path(face_models_dir) / PENDING_MERGE_FILENAME
 
@@ -111,6 +120,8 @@ def proposal_to_api_payload(record: Dict[str, Any]) -> Dict[str, Any]:
         'source_display_name': _display_name_from_user_id(source),
         'target_display_name': _display_name_from_user_id(target),
         'timestamp': str(record.get('timestamp') or _now_jst_iso()),
+        # 同一提案が複数ドメインの API から届くため、配信元ドメインを載せる。
+        'ros_domain_id': current_ros_domain_id(),
     }
 
 
